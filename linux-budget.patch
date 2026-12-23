@@ -1,0 +1,845 @@
+From c5ab277fa5ee4b9440dec95681c93db143963659 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:09:43 -0800
+Subject: [PATCH 1/6] mm: stop executable profile filtering on the first
+ mismatch per open
+
+Use a spare byte obtained by narrowing the experimental readahead order field on x86-64. Replace the mapping hint and PTE scan with a state byte in the open file. A new open starts fresh. A missing or inaccessible header during a fault also stops filtering.
+---
+ include/linux/fs.h |  6 +++++
+ mm/filemap.c       | 60 ++++++++++++----------------------------------
+ mm/internal.h      |  4 +---
+ mm/vma.c           |  2 +-
+ 4 files changed, 23 insertions(+), 49 deletions(-)
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index dd3b57c..0787ab3 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1155,6 +1155,7 @@ struct fown_struct {
+  *      the first of these pages is accessed.
+  * @ra_pages: Maximum size of a readahead request, copied from the bdi.
+  * @order: Preferred folio order used for most recent readahead.
++ * @exec_budget: Optional executable profile state for this open file.
+  * @mmap_miss: How many mmap accesses missed in the page cache.
+  * @prev_pos: The last byte in the most recent read request.
+  *
+@@ -1166,7 +1167,12 @@ struct file_ra_state {
+ 	unsigned int size;
+ 	unsigned int async_size;
+ 	unsigned int ra_pages;
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	unsigned char order;
++	unsigned char exec_budget;
++#else
+ 	unsigned short order;
++#endif
+ 	unsigned short mmap_miss;
+ 	loff_t prev_pos;
+ };
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 8521d6d..2411268 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3710,51 +3710,19 @@ static unsigned long cached_exec_mask(struct address_space *mapping,
+ 	return mask;
+ }
+ 
+-/* Positive hint only. Revalidate on every use, including after writes. */
+-void filemap_check_exec_note(struct address_space *mapping)
+-{
+-	if (!test_bit(AS_EXEC_NOTE, &mapping->flags) &&
+-	    cached_exec_mask(mapping, 1, 0))
+-		set_bit(AS_EXEC_NOTE, &mapping->flags);
+-}
+-
+ /*
+- * A scan entering a new window may happen to hit a predicted page.
+- * Two populated neighbours behind it suggest continuing the scan.
+- * Stay inside this VMA and PTE table. Sampling is advisory and racy.
++ * f_ra starts zeroed in init_file(). The open file description, including
++ * duplicates and inherited mappings, shares one irreversible fallback.
++ * A separate open starts fresh. A concurrent fault may finish using a
++ * previously observed hint. No decision changes the demand mapping.
+  */
+-static bool exec_scan(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+-{
+-	struct vm_area_struct *vma = vmf->vma;
+-	unsigned long addr;
+-	pgoff_t left = vmf->pgoff - first, right = last - vmf->pgoff;
+-	pte_t *pte;
+-	int step;
+-	bool dense;
+-
+-	/* Cover strides up to four pages, sampling outside the window. */
+-	if (left <= right && left < 4) {
+-		addr = vmf->address - left * PAGE_SIZE;
+-		if (pte_index(addr) < 2 || addr - vma->vm_start < 2 * PAGE_SIZE)
+-			return false;
+-		step = -1;
+-	} else if (right < 4) {
+-		addr = vmf->address + right * PAGE_SIZE;
+-		if (pte_index(addr) >= PTRS_PER_PTE - 2 ||
+-		    vma->vm_end - addr <= 2 * PAGE_SIZE)
+-			return false;
+-		step = 1;
+-	} else {
+-		return false;
+-	}
++enum { EXEC_UNCHECKED, EXEC_ACTIVE, EXEC_DISABLED };
+ 
+-	pte = pte_offset_map(vmf->pmd, addr);
+-	if (!pte)
+-		return false;
+-	dense = pte_present(ptep_get(pte + step)) &&
+-		pte_present(ptep_get(pte + 2 * step));
+-	pte_unmap(pte);
+-	return dense;
++void filemap_check_exec_note(struct file *file)
++{
++	if (READ_ONCE(file->f_ra.exec_budget) == EXEC_UNCHECKED &&
++	    cached_exec_mask(file->f_mapping, 1, 0))
++		cmpxchg(&file->f_ra.exec_budget, EXEC_UNCHECKED, EXEC_ACTIVE);
+ }
+ 
+ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+@@ -3766,9 +3734,11 @@ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+ 	    vmf->pgoff < *first || vmf->pgoff > *last)
+ 		return 0;
+ 	mask = cached_exec_mask(vmf->vma->vm_file->f_mapping, *first, *last);
+-	/* A mismatch falls back for the entire fault window. */
+-	if (!(mask & BIT(vmf->pgoff - *first)) || exec_scan(vmf, *first, *last))
++	/* An unavailable header also gives up speculation for this open. */
++	if (!(mask & BIT(vmf->pgoff - *first))) {
++		WRITE_ONCE(vmf->vma->vm_file->f_ra.exec_budget, EXEC_DISABLED);
+ 		return 0;
++	}
+ 
+ 	*last = *first + __fls(mask);
+ 	*first += __ffs(mask);
+@@ -4033,7 +4003,7 @@ out:
+ vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if (unlikely(test_bit(AS_EXEC_NOTE, &vmf->vma->vm_file->f_mapping->flags)) &&
++	if (unlikely(READ_ONCE(vmf->vma->vm_file->f_ra.exec_budget) == EXEC_ACTIVE) &&
+ 	    (vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
+ 		unsigned long mask = exec_profile_mask(vmf, &first, &last);
+ 
+diff --git a/mm/internal.h b/mm/internal.h
+index 7e3ce19..2d65cd7 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1658,9 +1658,7 @@ void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm);
+ int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm);
+ 
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-/* Experimental allocation in the gap before AS_FOLIO_ORDER_MIN. */
+-#define AS_EXEC_NOTE 11
+-void filemap_check_exec_note(struct address_space *mapping);
++void filemap_check_exec_note(struct file *file);
+ #endif
+ 
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/vma.c b/mm/vma.c
+index ed2c0e4..f7fce2d 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2529,7 +2529,7 @@ static void __mmap_complete(struct mmap_state *map, struct vm_area_struct *vma)
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+ 	if ((vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE)) == VM_EXEC &&
+ 	    vma->vm_file && vma->vm_ops && vma->vm_ops->map_pages == filemap_map_pages)
+-		filemap_check_exec_note(vma->vm_file->f_mapping);
++		filemap_check_exec_note(vma->vm_file);
+ #endif
+ 	perf_event_mmap(vma);
+ 
+-- 
+2.56.1
+
+
+From cb2ff2a3f46d561f0d218cf755a327b67ac9f825 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:09:43 -0800
+Subject: [PATCH 2/6] mm: limit narrowing to 32 fault windows per open file
+
+Spend a credit before narrowing and fall back on contention. This bounds successful narrowing decisions even when accesses front-load every predicted page. It does not bound total page faults or CPU.
+---
+ mm/filemap.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 2411268..2c0d5c9 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3716,30 +3716,40 @@ static unsigned long cached_exec_mask(struct address_space *mapping,
+  * A separate open starts fresh. A concurrent fault may finish using a
+  * previously observed hint. No decision changes the demand mapping.
+  */
+-enum { EXEC_UNCHECKED, EXEC_ACTIVE, EXEC_DISABLED };
++/* Values above DISABLED encode remaining speculative windows plus one. */
++enum { EXEC_UNCHECKED, EXEC_DISABLED, EXEC_INITIAL = EXEC_DISABLED + 32 };
+ 
+ void filemap_check_exec_note(struct file *file)
+ {
+ 	if (READ_ONCE(file->f_ra.exec_budget) == EXEC_UNCHECKED &&
+ 	    cached_exec_mask(file->f_mapping, 1, 0))
+-		cmpxchg(&file->f_ra.exec_budget, EXEC_UNCHECKED, EXEC_ACTIVE);
++		cmpxchg(&file->f_ra.exec_budget, EXEC_UNCHECKED, EXEC_INITIAL);
+ }
+ 
+ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+ 					       pgoff_t *first, pgoff_t *last)
+ {
++	unsigned char *state = &vmf->vma->vm_file->f_ra.exec_budget;
++	unsigned char left = READ_ONCE(*state);
+ 	unsigned long mask;
+ 
+-	if (*last - *first >= BITS_PER_LONG ||
++	if (left <= EXEC_DISABLED || *last - *first >= BITS_PER_LONG ||
+ 	    vmf->pgoff < *first || vmf->pgoff > *last)
+ 		return 0;
+ 	mask = cached_exec_mask(vmf->vma->vm_file->f_mapping, *first, *last);
+ 	/* An unavailable header also gives up speculation for this open. */
+ 	if (!(mask & BIT(vmf->pgoff - *first))) {
+-		WRITE_ONCE(vmf->vma->vm_file->f_ra.exec_budget, EXEC_DISABLED);
++		WRITE_ONCE(*state, EXEC_DISABLED);
+ 		return 0;
+ 	}
+ 
++	/* Do not spend a credit for a fully predicted window. */
++	if (mask == GENMASK(*last - *first, 0))
++		return 0;
++	/* A competing fault wins the credit. Never retry or replenish. */
++	if (cmpxchg(state, left, left - 1) != left)
++		return 0;
++
+ 	*last = *first + __fls(mask);
+ 	*first += __ffs(mask);
+ 	mask >>= __ffs(mask);
+@@ -4003,7 +4013,7 @@ out:
+ vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if (unlikely(READ_ONCE(vmf->vma->vm_file->f_ra.exec_budget) == EXEC_ACTIVE) &&
++	if (unlikely(READ_ONCE(vmf->vma->vm_file->f_ra.exec_budget) > EXEC_DISABLED) &&
+ 	    (vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
+ 		unsigned long mask = exec_profile_mask(vmf, &first, &last);
+ 
+-- 
+2.56.1
+
+
+From 6ce11ab2b74579e8342b28cfa20c6e332bdc3da5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:09:43 -0800
+Subject: [PATCH 3/6] mm: exclude read-only shared mappings from the profile
+ path
+
+A read-only shared mapping may lack VM_SHARED. Check VM_MAYSHARE at setup and at fault time.
+---
+ mm/filemap.c | 2 +-
+ mm/vma.c     | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 2c0d5c9..0d0eb62 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -4014,7 +4014,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+ 	if (unlikely(READ_ONCE(vmf->vma->vm_file->f_ra.exec_budget) > EXEC_DISABLED) &&
+-	    (vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
++	    (vmf->vma->vm_flags & (VM_EXEC | VM_MAYSHARE | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
+ 		unsigned long mask = exec_profile_mask(vmf, &first, &last);
+ 
+ 		if (mask)
+diff --git a/mm/vma.c b/mm/vma.c
+index f7fce2d..286fc39 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2527,7 +2527,7 @@ static void __mmap_complete(struct mmap_state *map, struct vm_area_struct *vma)
+ 	vm_flags_t vm_flags = vma->vm_flags;
+ 
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if ((vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE)) == VM_EXEC &&
++	if ((vm_flags & (VM_EXEC | VM_MAYSHARE | VM_WRITE)) == VM_EXEC &&
+ 	    vma->vm_file && vma->vm_ops && vma->vm_ops->map_pages == filemap_map_pages)
+ 		filemap_check_exec_note(vma->vm_file);
+ #endif
+-- 
+2.56.1
+
+
+From 5a5e8f0f5b61b6d29a4ae35c9facffe6e0387bd0 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:09:43 -0800
+Subject: [PATCH 4/6] tools/mm: exercise late mismatches, file sharing and
+ concurrent policy updates
+
+---
+ .../mm/exec-profile/compare/budget-report.py  | 40 ++++++++
+ tools/mm/exec-profile/compare/budget-test.sh  | 94 +++++++++++++++++++
+ tools/mm/exec-profile/compare/run-scan.sh     |  4 +-
+ tools/mm/exec-profile/disk/probe.c            | 36 ++++++-
+ 4 files changed, 167 insertions(+), 7 deletions(-)
+ create mode 100644 tools/mm/exec-profile/compare/budget-report.py
+ create mode 100644 tools/mm/exec-profile/compare/budget-test.sh
+
+diff --git a/tools/mm/exec-profile/compare/budget-report.py b/tools/mm/exec-profile/compare/budget-report.py
+new file mode 100644
+index 0000000..337cc9a
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-report.py
+@@ -0,0 +1,40 @@
++"""Run from a directory with test-<arm>/, controls/ and disk/ logs."""
++from pathlib import Path
++from statistics import mean,median
++import sys
++
++labels='match read shared sequential forward shifted reverse stride2 stride4 permuted stride16 transition deferred'.split()
++arms=sys.argv[1:] or ['gated','once','cap']
++def read(path):
++    lines=Path(path).read_text().splitlines()
++    assert 'FINISHED' in lines and not any(x.startswith(('BUG:','WARNING:','FAIL','ERROR','Kernel panic')) for x in lines),path
++    return lines
++base={}
++print('arm,walk,mean_minor,max_minor,mean_present')
++for k in arms:
++    lines=read(f'test-{k}/{k}.bz.extended')
++    rows={}
++    for line in lines:
++        if line.startswith('PROBE,'):
++            kind,mode,phase,faults,present,total=map(int,line.split(',')[1:])
++            key=kind,mode,phase
++            assert key not in rows
++            rows[key]=faults,present
++            assert base.setdefault(key,total)==total
++    assert len(rows)==563 and 'LIFETIME 64' in lines
++    for i,name in enumerate(labels):
++        f,p=zip(*(rows[0,i,j] for j in range(16)))
++        print(k,name,mean(f),max(f),mean(p),sep=',')
++    for kind,name in [(23,'duplicate'),(24,'reopen')]:
++        f,p=rows[kind,0,0]
++        print(k,name,f,f,p,sep=',')
++print('arm,program,cpu_us,change_pct,rss_kib')
++baseline={}
++for k in arms:
++    lines=read(f'controls/{k}.apps')
++    for name in ['bash','compact','python','git','node']:
++        rows=[list(map(int,x.split(',')[2:])) for x in lines if x.startswith('ROW,'+name+',')]
++        assert len(rows)==7
++        cpu=median(x[3]+x[4] for x in rows if not x[2])
++        ref=baseline.setdefault(name,cpu)
++        print(k,name,cpu,round(100*(cpu/ref-1),2),median(x[8] for x in rows if x[2]),sep=',')
+diff --git a/tools/mm/exec-profile/compare/budget-test.sh b/tools/mm/exec-profile/compare/budget-test.sh
+new file mode 100644
+index 0000000..e8ee104
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-test.sh
+@@ -0,0 +1,94 @@
++#!/bin/bash
++# Run from a capped kernel source tree. Exercise the actual policy in
++# user space with a mock cached mask and compiler atomic operations.
++set -eu
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++sed -n '/^struct file_ra_state {/,/^};/p' include/linux/fs.h >"$tmp/layout.h"
++sed -n '/^enum { EXEC_UNCHECKED/,/^#endif/{ /^#endif/!p; }' mm/filemap.c >"$tmp/policy.h"
++cat >"$tmp/test.c" <<'C'
++#include <assert.h>
++#include <stddef.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <sys/types.h>
++typedef unsigned long pgoff_t;
++#define file_ra_state original
++#include "layout.h"
++#undef file_ra_state
++#define CONFIG_EXEC_PAGE_PROFILE 1
++#include "layout.h"
++_Static_assert(sizeof(struct original)==sizeof(struct file_ra_state),"growth");
++_Static_assert(offsetof(struct original,mmap_miss)==offsetof(struct file_ra_state,mmap_miss),"offset");
++struct file { struct file_ra_state f_ra; unsigned long f_mapping; };
++struct area { struct file *vm_file; };
++struct vm_fault { struct area *vma; pgoff_t pgoff; };
++#define READ_ONCE(x) __atomic_load_n(&(x),__ATOMIC_RELAXED)
++#define WRITE_ONCE(x,y) __atomic_store_n(&(x),y,__ATOMIC_RELAXED)
++#define cmpxchg(p,a,b) ({unsigned char prev=(a); __atomic_compare_exchange_n(p,&prev,b,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); prev;})
++#define noinline __attribute__((noinline))
++#define BIT(x) (1UL<<(x))
++#define BITS_PER_LONG 64
++#define GENMASK(h,l) ((~0UL>>(63-(h))) & (~0UL<<(l)))
++#define __fls(x) (63-__builtin_clzl(x))
++#define __ffs(x) __builtin_ctzl(x)
++static unsigned long cached_exec_mask(unsigned long bits,pgoff_t a,pgoff_t b)
++{
++ return a>b ? 1 : bits & GENMASK(b-a,0);
++}
++#include "policy.h"
++static struct file f;
++static struct area v={&f};
++static int try_page(unsigned long page)
++{
++ struct vm_fault vm={&v,page};
++ pgoff_t a=0,b=15;
++ unsigned long m=exec_profile_mask(&vm,&a,&b);
++ assert(a<=page && b>=page && (!m || (m&BIT(page-a))));
++ return a || b!=15 || m;
++}
++enum { N=8, R=1000 };
++static int count[N];
++static pthread_barrier_t bar;
++static void *worker(void *arg)
++{
++ int i=*(int *)arg;
++ for(int r=0;r<R;r++){
++  pthread_barrier_wait(&bar);
++  int n=0;
++  for(int j=0;j<64;j++){
++   filemap_check_exec_note(&f);
++   n+=try_page((r%2 && !i && j==1)?2:0);
++  }
++  count[i]=n;
++  pthread_barrier_wait(&bar);
++ }
++ return NULL;
++}
++int main(void)
++{
++ printf("readahead bytes %zu -> %zu\n",sizeof(struct original),sizeof(f.f_ra));
++ for(unsigned long bits=0;bits<65536;bits++)for(int i=0;i<16;i++){
++  f.f_mapping=bits;
++  f.f_ra.exec_budget=EXEC_INITIAL;
++  int used=try_page(i);
++  assert(used==!!((bits&BIT(i)) && bits!=65535));
++  assert(f.f_ra.exec_budget==(!(bits&BIT(i))?EXEC_DISABLED:EXEC_INITIAL-used));
++ }
++ pthread_t t[N]; int ids[N];
++ pthread_barrier_init(&bar,NULL,N+1);
++ for(int i=0;i<N;i++){ids[i]=i;assert(!pthread_create(t+i,NULL,worker,ids+i));}
++ for(int r=0;r<R;r++){
++  f.f_mapping=257; f.f_ra.exec_budget=0;
++  pthread_barrier_wait(&bar);
++  pthread_barrier_wait(&bar);
++  int n=0; for(int i=0;i<N;i++)n+=count[i];
++  assert(n<=32 && (r%2 || n==32));
++  assert(f.f_ra.exec_budget==EXEC_DISABLED);
++ }
++ for(int i=0;i<N;i++)pthread_join(t[i],NULL);
++ puts("PASS 1048576 mask/page pairs and 1000 eight-thread rounds");
++}
++C
++gcc -O2 -Wall -Werror -pthread "$tmp/test.c" -o "$tmp/test"
++"$tmp/test"
+diff --git a/tools/mm/exec-profile/compare/run-scan.sh b/tools/mm/exec-profile/compare/run-scan.sh
+index ee5f7d6..5e14fa7 100644
+--- a/tools/mm/exec-profile/compare/run-scan.sh
++++ b/tools/mm/exec-profile/compare/run-scan.sh
+@@ -17,7 +17,7 @@ for kernel in "$@"; do
+     test "$rc" = 1
+     grep -q '^FINISHED' "$log"
+     grep -q '^LIFETIME 64' "$log"
+-    test "$(grep -c ^PROBE "$log")" = 544
++    test "$(grep -c ^PROBE "$log")" = 563
+     awk -F, '$1=="PROBE" && $2==0 {n[$3]++; f[$3]+=$5; p[$3]+=$6}
+-        END {for(i=0;i<12;i++){if(n[i]!=16)exit 1; print FILENAME,i,f[i]/16,p[i]/16}}' "$log"
++        END {for(i=0;i<13;i++){if(n[i]!=16)exit 1; print FILENAME,i,f[i]/16,p[i]/16}}' "$log"
+ done
+diff --git a/tools/mm/exec-profile/disk/probe.c b/tools/mm/exec-profile/disk/probe.c
+index d07c273..67b232d 100644
+--- a/tools/mm/exec-profile/disk/probe.c
++++ b/tools/mm/exec-profile/disk/probe.c
+@@ -51,16 +51,29 @@ static void install(int kind){
+  }
+  image.desc=t;check(sizeof(image)==4096);check(pwrite(f,&image,sizeof image,0)==sizeof image);
+ }
+-static void trial(int kind,int mode,int phase){
++static int reopen_fixture(void){
++ char path[64];
++ snprintf(path,sizeof path,"/proc/self/fd/%d",f);
++ int fd=open(path,O_RDONLY);
++ check(fd>=0);
++ return fd;
++}
++static int trial(int fd,int kind,int mode,int phase){
+  unsigned char *b=mmap(NULL,SIZE+16*P,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  check(b!=MAP_FAILED);
+  unsigned char *p=b+((phase-((uintptr_t)b>>12))&15)*P;
+  int prot=PROT_READ|(mode==1?0:PROT_EXEC);
+- check(mmap(p,SIZE,prot,MAP_FIXED|(mode==2?MAP_SHARED:MAP_PRIVATE),f,0)==p);
++ check(mmap(p,SIZE,prot,MAP_FIXED|(mode==2?MAP_SHARED:MAP_PRIVATE),fd,0)==p);
+  if(mode==3)check(madvise(p,SIZE,MADV_SEQUENTIAL)==0);
+  struct rusage a,z;getrusage(RUSAGE_SELF,&a);
+  unsigned sum=0;
+- if(mode>=6){
++ if(mode==12){
++  /* Defer every mismatch until all predicted pages have faulted. */
++  for(int pass=0;pass<2;pass++)
++   for(int i=0;i<N;i++)
++    if((i%32==0 || i%32==8)==(pass==0))sum+=p[i*P+4095];
++  check(sum==90*(N-1));
++ }else if(mode>=6){
+   /* Reverse, stride 2/4, permuted dense, permuted sparse, and
+      a correctly predicted sparse prefix followed by a scan. */
+   int stride=mode==7?2:mode==8?4:mode==10?16:1;
+@@ -83,6 +96,7 @@ static void trial(int kind,int mode,int phase){
+  if(mode<6)check(sum==90*(mode==4?N-1:63));
+  printf("PROBE,%d,%d,%d,%ld,%d,%d\n",kind,mode,phase,z.ru_minflt-a.ru_minflt,present,sum);
+  check(!munmap(b,SIZE+16*P));
++ return present;
+ }
+ int main(void){
+  setbuf(stdout,NULL);ioperm(0xf4,4,1);
+@@ -94,9 +108,21 @@ int main(void){
+  }
+  for(int k=0;k<=22;k++){
+   install(k);
+-  for(int mode=0;mode<(k==0?12:1);mode++)
+-   for(int phase=0;phase<16;phase++)trial(k,mode,phase);
++  for(int mode=0;mode<(k==0?13:1);mode++)
++   for(int phase=0;phase<16;phase++){
++    int fd=reopen_fixture();
++    trial(fd,k,mode,phase);
++    close(fd);
++   }
+  }
++ install(0);
++ int original=reopen_fixture(),alias=dup(original),fresh=reopen_fixture();
++ check(alias>=0);
++ trial(original,23,9,0);
++ int shared=trial(alias,23,0,0);
++ int independent=trial(fresh,24,0,0);
++ printf("REOPEN,%d,%d\n",shared,independent);
++ close(original);close(alias);close(fresh);
+  for(int i=0;i<64;i++){
+   install(0);
+   unsigned char *p=mmap(NULL,SIZE,PROT_READ|PROT_EXEC,MAP_PRIVATE,f,0);check(p!=MAP_FAILED);
+-- 
+2.56.1
+
+
+From 5516197caac0a5eb7fd41385d103f7df6295a934 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:10:27 -0800
+Subject: [PATCH 5/6] mm: test a tighter 16-window limit for short executable
+ startups
+
+---
+ mm/filemap.c                                 | 2 +-
+ tools/mm/exec-profile/compare/budget-test.sh | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 0d0eb62..e6b3395 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3717,7 +3717,7 @@ static unsigned long cached_exec_mask(struct address_space *mapping,
+  * previously observed hint. No decision changes the demand mapping.
+  */
+ /* Values above DISABLED encode remaining speculative windows plus one. */
+-enum { EXEC_UNCHECKED, EXEC_DISABLED, EXEC_INITIAL = EXEC_DISABLED + 32 };
++enum { EXEC_UNCHECKED, EXEC_DISABLED, EXEC_INITIAL = EXEC_DISABLED + 16 };
+ 
+ void filemap_check_exec_note(struct file *file)
+ {
+diff --git a/tools/mm/exec-profile/compare/budget-test.sh b/tools/mm/exec-profile/compare/budget-test.sh
+index e8ee104..46de149 100644
+--- a/tools/mm/exec-profile/compare/budget-test.sh
++++ b/tools/mm/exec-profile/compare/budget-test.sh
+@@ -83,7 +83,7 @@ int main(void)
+   pthread_barrier_wait(&bar);
+   pthread_barrier_wait(&bar);
+   int n=0; for(int i=0;i<N;i++)n+=count[i];
+-  assert(n<=32 && (r%2 || n==32));
++  assert(n<=EXEC_INITIAL-EXEC_DISABLED && (r%2 || n==EXEC_INITIAL-EXEC_DISABLED));
+   assert(f.f_ra.exec_budget==EXEC_DISABLED);
+  }
+  for(int i=0;i<N;i++)pthread_join(t[i],NULL);
+-- 
+2.56.1
+
+
+From 415b1628878ad945097104562784acdf1c1e0eec Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 19:12:10 -0800
+Subject: [PATCH 6/6] tools/mm: record matched runs and experimental
+ limitations
+
+---
+ tools/mm/exec-profile/compare/budget-cap.csv  | 12 +++
+ .../exec-profile/compare/budget-controls.txt  | 82 +++++++++++++++++
+ .../mm/exec-profile/compare/budget-gated.csv  | 12 +++
+ tools/mm/exec-profile/compare/budget-once.csv | 12 +++
+ .../mm/exec-profile/compare/budget-short.csv  | 12 +++
+ tools/mm/exec-profile/compare/budget.md       | 92 +++++++++++++++++++
+ 6 files changed, 222 insertions(+)
+ create mode 100644 tools/mm/exec-profile/compare/budget-cap.csv
+ create mode 100644 tools/mm/exec-profile/compare/budget-controls.txt
+ create mode 100644 tools/mm/exec-profile/compare/budget-gated.csv
+ create mode 100644 tools/mm/exec-profile/compare/budget-once.csv
+ create mode 100644 tools/mm/exec-profile/compare/budget-short.csv
+ create mode 100644 tools/mm/exec-profile/compare/budget.md
+
+diff --git a/tools/mm/exec-profile/compare/budget-cap.csv b/tools/mm/exec-profile/compare/budget-cap.csv
+new file mode 100644
+index 0000000..b3bef74
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-cap.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,16797.5,16797.5,-0.2,-0.31,-0.16,126.0,126.0,2830.0,2642.0,1862.0,1670.0,2.0,2.0
++ext2-function,7637.5,7655.5,0.42,-0.07,0.75,130.0,134.0,2888.0,2770.0,1912.0,1788.0,0.0,0.0
++ext2-startup,7221.0,7087.0,-1.84,-1.84,-1.73,127.0,128.0,2828.0,2586.0,1840.0,1608.0,0.0,0.0
++ext2-work,14091.5,13996.5,-0.85,-0.86,-0.81,129.0,129.0,2866.0,2620.0,1900.0,1658.0,0.0,0.0
++ext4-evict,15188.5,15744.5,-0.92,-1.37,9.68,126.0,126.0,2848.0,2614.0,1912.0,1664.0,2.0,2.0
++ext4-function,7623.0,7634.0,0.08,-0.4,0.41,130.0,133.0,2870.0,2734.0,1916.0,1764.0,0.0,0.0
++ext4-startup,7224.0,7107.0,-1.99,-2.09,-1.81,127.0,127.0,2864.0,2620.0,1926.0,1674.0,0.0,0.0
++ext4-work,14109.0,14005.5,-0.9,-0.92,-0.6,128.0,128.0,2900.0,2620.0,1928.0,1658.0,0.0,0.0
++ram-function,7611.0,7639.0,0.06,0.06,0.18,129.0,134.5,2882.0,2820.0,1912.0,1830.0,0.0,0.0
++ram-startup,7194.5,7087.0,-1.68,-2.24,-1.18,127.0,127.0,2854.0,2590.0,1910.0,1604.0,0.0,0.0
++ram-work,14114.0,13960.5,-1.16,-1.29,-0.94,129.0,128.0,2882.0,2624.0,1910.0,1658.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/budget-controls.txt b/tools/mm/exec-profile/compare/budget-controls.txt
+new file mode 100644
+index 0000000..99cc537
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-controls.txt
+@@ -0,0 +1,82 @@
++arm,walk,mean_minor,max_minor,mean_present
++gated,match,47.5,63,64
++gated,read,47.5,63,760
++gated,shared,47.5,63,64
++gated,sequential,47.5,63,760
++gated,forward,69.75,97,1024
++gated,shifted,64,64,556
++gated,reverse,68.875,97,1024
++gated,stride2,73.5,97,1023.875
++gated,stride4,81,97,1023.25
++gated,permuted,69.5625,71,1024
++gated,stride16,64,64,560
++gated,transition,59.3125,81,550.5625
++gated,deferred,112.375,128,1024
++gated,duplicate,32,32,64
++gated,reopen,32,32,64
++once,match,47.5,63,64
++once,read,47.5,63,760
++once,shared,47.5,63,64
++once,sequential,47.5,63,760
++once,forward,65.875,66,1024
++once,shifted,62.0625,64,978.375
++once,reverse,64.9375,65,1024
++once,stride2,65.75,66,1023.875
++once,stride4,65.5,66,1023.25
++once,permuted,65.875,66,1024
++once,stride16,64,64,1009.5
++once,transition,57.375,65,550.5625
++once,deferred,112.375,128,1024
++once,duplicate,32,32,512
++once,reopen,32,32,64
++cap,match,47.5,63,296.5
++cap,read,47.5,63,760
++cap,shared,47.5,63,760
++cap,sequential,47.5,63,760
++cap,forward,65.875,66,1024
++cap,shifted,62.0625,64,978.375
++cap,reverse,64.9375,65,1024
++cap,stride2,65.75,66,1023.875
++cap,stride4,65.5,66,1023.25
++cap,permuted,65.875,66,1024
++cap,stride16,64,64,1009.5
++cap,transition,57.375,65,550.5625
++cap,deferred,96.875,97,1024
++cap,duplicate,32,32,512
++cap,reopen,32,32,64
++short,match,47.5,63,528.5
++short,read,47.5,63,760
++short,shared,47.5,63,760
++short,sequential,47.5,63,760
++short,forward,65.875,66,1024
++short,shifted,62.0625,64,978.375
++short,reverse,64.9375,65,1024
++short,stride2,65.75,66,1023.875
++short,stride4,65.5,66,1023.25
++short,permuted,65.875,66,1024
++short,stride16,64,64,1009.5
++short,transition,56.4375,64,664
++short,deferred,80.875,81,1024
++short,duplicate,32,32,512
++short,reopen,32,32,288
++arm,program,cpu_us,change_pct,rss_kib
++gated,bash,11439,0.0,3298.0
++gated,compact,9532,0.0,3190.0
++gated,python,285311,0.0,9356.0
++gated,git,7987,0.0,3800.0
++gated,node,460648,0.0,38814.0
++once,bash,11473,0.3,3188.0
++once,compact,9515,-0.18,3100.0
++once,python,285129,-0.06,9386.0
++once,git,8052,0.81,3756.0
++once,node,452885,-1.69,38738.0
++cap,bash,11379,-0.52,3248.0
++cap,compact,9577,0.47,3068.0
++cap,python,285250,-0.02,9364.0
++cap,git,7966,-0.26,3774.0
++cap,node,433553,-5.88,38798.0
++short,bash,11398,-0.36,3228.0
++short,compact,9627,1.0,3092.0
++short,python,285365,0.02,9342.0
++short,git,7937,-0.63,3718.0
++short,node,449778,-2.36,38768.0
+diff --git a/tools/mm/exec-profile/compare/budget-gated.csv b/tools/mm/exec-profile/compare/budget-gated.csv
+new file mode 100644
+index 0000000..c0b2441
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-gated.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17054.5,16925.0,-0.61,-0.62,-0.56,126.0,125.0,2862.0,2608.0,1864.0,1634.0,2.0,2.0
++ext2-function,7636.0,7619.0,-0.21,-0.21,-0.2,129.0,134.0,2894.0,2684.0,1914.0,1726.0,0.0,0.0
++ext2-startup,7204.5,7073.0,-1.51,-2.04,-1.46,127.0,127.0,2862.0,2606.0,1910.0,1668.0,0.0,0.0
++ext2-work,14098.0,13998.5,-0.84,-0.87,-0.84,128.0,128.0,2864.0,2646.0,1906.0,1660.0,0.0,0.0
++ext4-evict,15860.0,15675.5,0.1,-8.87,9.29,126.0,126.0,2876.0,2620.0,1914.0,1662.0,2.0,2.0
++ext4-function,7628.0,7633.5,0.24,0.21,0.34,129.0,134.5,2890.0,2758.0,1922.0,1772.0,0.0,0.0
++ext4-startup,7184.0,7083.0,-1.58,-1.67,-1.3,126.0,127.0,2840.0,2642.0,1862.0,1680.0,0.0,0.0
++ext4-work,14104.0,13994.0,-0.87,-1.04,-0.65,128.0,128.5,2874.0,2614.0,1906.0,1642.0,0.0,0.0
++ram-function,7643.0,7612.0,-0.48,-0.59,-0.25,130.0,134.0,2874.0,2750.0,1904.0,1792.0,0.0,0.0
++ram-startup,7223.0,7080.0,-1.61,-1.86,-1.42,128.0,127.0,2838.0,2628.0,1856.0,1680.0,0.0,0.0
++ram-work,14114.5,14010.0,-0.84,-0.91,-0.65,129.0,128.5,2886.0,2608.0,1924.0,1646.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/budget-once.csv b/tools/mm/exec-profile/compare/budget-once.csv
+new file mode 100644
+index 0000000..1ad47c8
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-once.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17015.0,16929.0,-0.78,-1.32,-0.1,126.5,126.0,2890.0,2636.0,1944.0,1664.0,2.0,2.0
++ext2-function,7612.0,7651.5,0.16,-0.16,0.25,129.0,134.0,2890.0,2766.0,1910.0,1832.0,0.0,0.0
++ext2-startup,7222.0,7083.0,-1.7,-1.84,-1.63,127.5,127.0,2834.0,2620.0,1862.0,1672.0,0.0,0.0
++ext2-work,14106.0,14011.5,-0.68,-0.74,-0.62,129.0,130.0,2866.0,2622.0,1896.0,1660.0,0.0,0.0
++ext4-evict,15905.0,15699.5,-1.42,-8.64,4.48,126.0,127.0,2838.0,2566.0,1864.0,1610.0,2.0,2.0
++ext4-function,7618.5,7672.0,0.59,0.59,0.61,129.0,134.0,2902.0,2742.0,1920.0,1790.0,0.0,0.0
++ext4-startup,7224.5,7130.0,-1.36,-1.62,-1.36,127.0,127.0,2884.0,2620.0,1920.0,1664.0,0.0,0.0
++ext4-work,14100.5,13990.5,-0.76,-0.77,-0.74,129.0,128.0,2898.0,2610.0,1932.0,1644.0,0.0,0.0
++ram-function,7616.5,7635.5,-0.15,-0.15,0.02,129.0,133.5,2902.0,2792.0,1912.0,1842.0,0.0,0.0
++ram-startup,7238.0,7100.0,-1.6,-1.89,-1.42,126.0,127.0,2894.0,2618.0,1930.0,1668.0,0.0,0.0
++ram-work,14100.5,13983.5,-0.86,-1.1,-0.69,129.0,128.0,2888.0,2658.0,1912.0,1694.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/budget-short.csv b/tools/mm/exec-profile/compare/budget-short.csv
+new file mode 100644
+index 0000000..dc74c61
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget-short.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17039.0,16880.0,-0.62,-1.28,-0.31,127.0,126.5,2850.0,2622.0,1886.0,1658.0,2.0,2.0
++ext2-function,7632.5,7636.0,0.2,-0.02,0.24,130.0,134.0,2898.0,2790.0,1920.0,1802.0,0.0,0.0
++ext2-startup,7193.5,7111.0,-1.28,-1.48,-1.11,127.0,129.0,2872.0,2638.0,1910.0,1674.0,0.0,0.0
++ext2-work,14097.5,13986.0,-0.81,-1.02,-0.64,129.0,129.0,2882.0,2628.0,1906.0,1650.0,0.0,0.0
++ext4-evict,15840.0,15650.5,-1.13,-9.39,8.91,127.0,127.0,2910.0,2640.0,1926.0,1660.0,2.0,2.0
++ext4-function,7626.5,7636.0,-0.12,-0.32,0.02,130.0,135.0,2880.0,2736.0,1932.0,1756.0,0.0,0.0
++ext4-startup,7204.0,7125.0,-1.21,-1.81,-0.93,127.0,128.0,2876.0,2638.0,1890.0,1658.0,0.0,0.0
++ext4-work,14118.0,14015.0,-0.79,-0.8,-0.79,129.0,129.0,2872.0,2604.0,1912.0,1646.0,0.0,0.0
++ram-function,7616.0,7605.0,0.04,-0.12,0.1,130.0,134.0,2900.0,2790.0,1940.0,1804.0,0.0,0.0
++ram-startup,7202.0,7099.0,-1.47,-1.58,-1.46,127.0,128.0,2862.0,2622.0,1888.0,1668.0,0.0,0.0
++ram-work,14111.0,14005.0,-0.73,-1.17,-0.5,129.0,130.0,2884.0,2628.0,1902.0,1658.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/budget.md b/tools/mm/exec-profile/compare/budget.md
+new file mode 100644
+index 0000000..3f579a3
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/budget.md
+@@ -0,0 +1,92 @@
++# Per-open executable profile fallback on Linux v6.18
++
++Apply linux-budget.patch with git am after linux-scan.patch and the
++prerequisites listed in scan.md. The series removes the previous PTE
++heuristic and the unreserved address_space flag. The positive hint and
++fallback now share a byte with no increase in file_ra_state size in this
++x86-64 configuration. The price is shrinking order from u16 to u8 under
++the experimental option. This internal layout change requires review,
++including other kernel configurations, BTF consumers and all readahead
++users. Rebuild modules with the matching configuration.
++
++## Policy
++
++A fresh open starts unchecked. On a matching executable mmap, install the
++positive state only if still unchecked. Revalidate the cached ELF header
++on use. The first unpredicted page or failed lookup permanently disables
++filtering for this open. Dup and fork share this decision and separate
++opens are independent. The cap variants also consume one credit before
++each narrowing. A competing compare/exchange failure leaves the full
++window. A stale mapping may lose the benefit after a transient miss.
++
++The claim is at most K successful window narrowings per initialized open
++file description while its readahead state is retained. The counter
++strictly decreases after activation, down to an absorbing disabled state.
++This is not a bound on elapsed time, extra faults, retries from eviction,
++or work across fresh opens. Repeated mappings of one descriptor can
++interfere. The test for read-only shared mappings is fixed in commit 3.
++That fix can also be considered independently of the new heuristic.
++
++## Reproduction and scope
++
++Use disk/README.md and compare/README.md with the following adjustments.
++Save kernels at these points. Copy the final test tools to a separate
++directory so all variants use the same probes.
++
++* gated uses linux-filemap-study.patch before linux-scan.patch, with
++  the new byte layout compiled in but unused, as an experimental control.
++  Use the first commit's fs.h with that baseline. This is not stock.
++* once uses commit 1, without any cap.
++* cap uses commit 3 (32 windows).
++* short uses commit 5 (16 windows).
++
++Use Bash 5.3.0 with --without-bash-malloc and CFLAGS='-O2 -g'. Change
++the patchlevel assertion in the local copy of disk/relink.py from 20 to 0.
++The previous experiment used 5.3.20. Avoid comparing absolute results
++across experiments. We trained under gated with fault-around set to one
++page, collecting 115 executable pages across startup and a loop. Only
++the main executable gets a profile. Use the same union images for all
++four kernels, one boot per placement, and save the logs in disk/ and
++disk/cross/ as ARM-2.log. Each pair has 968 Bash rows. Run
++
++    python3 disk/analyze.py disk/ARM-2.log disk/cross/ARM-2.log
++
++Replace ARM with the variant name. Startup CPU is the median of paired
++guest CPU changes for active versus a one-byte inactive note. RSS is the
++sum of smaps RSS at process exit with the stop helper loaded. The number
++of boots is too small to rank CPU results. These are QEMU TCG -icount
++single-vCPU results only. There is no native kernel or SMP validation.
++
++Run compare/run-scan.sh separately in test-ARM/ with an absolute path to
++ARM.bz. Each case reopens the memfd read-only through procfs. Mode 12
++reads every predicted page before all unpredicted pages. The final three
++trials contrast dup and reopen. The shared read-only test now exercises
++the VM_MAYSHARE case. Use compare/apps and image.py in controls/ with
++COMPACT pointing to the newly built unprofiled Bash. Use five timing
++launches and two RSS launches per app. The controls used Debian Python
++3.13.5, Git 2.47.3 and Node 24.24.0. Run from the logs' parent directory
++
++    python3 /path/to/compare/budget-report.py gated once cap short
++
++Run bash tools/mm/exec-profile/compare/budget-test.sh in the capped source
++tree. This user-space test extracts the policy, mocks the cached mask,
++and substitutes compiler atomics. It checks all 16-bit masks at every
++demand position and runs eight concurrent workers. It does not exercise
++kernel page caching, VMA lifetimes or the kernel memory model.
++
++## Interpretation
++
++There were 3872 paired-arm Bash observations, 2252 probe rows, and 140
++unprofiled controls in this pass. Warm ext4 startup with cap saved 244
++KiB and 1.99% paired guest CPU. Short saved 238 KiB and 1.21%. Neither
++establishes a hardware gain. The function outside training added three
++median minor faults with cap and five with short. Small unprofiled samples
++cannot rule out overhead. The controls compare against gated, not pristine.
++
++The permuted test dropped from 69.5625 to 65.875 mean faults with either
++cap. Delayed misses averaged 112.375 on gated and once, 96.875 with cap,
++and 80.875 with short. Short mapped 528.5 pages on a matching sparse
++walk compared with 296.5 for cap and 64 for once. Use the 32-window
++variant for more testing where retaining sparse mappings matters. No
++single fixed budget is universally preferable. Read-only MAP_SHARED
++averaged 760 pages under both corrected variants versus 64 previously.
+-- 
+2.56.1
+
