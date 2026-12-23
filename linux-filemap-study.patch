@@ -1,0 +1,1456 @@
+From d5b7f40949004436b29b42e93fc18a721566b79f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:29:15 -0800
+Subject: [PATCH 1/4] mm: consult cached first-page notes in generic filemap
+ fault-around
+
+---
+ fs/ext4/file.c |  13 ------
+ mm/filemap.c   | 123 ++++++++++++-------------------------------------
+ mm/internal.h  |  27 -----------
+ mm/shmem.c     |  37 ---------------
+ mm/vma.c       |  17 -------
+ mm/vma_init.c  |  10 ----
+ 6 files changed, 30 insertions(+), 197 deletions(-)
+
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+index 117b1f7..7a8b309 100644
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -804,19 +804,6 @@ static const struct vm_operations_struct ext4_file_vm_ops = {
+ 	.page_mkwrite   = ext4_page_mkwrite,
+ };
+ 
+-#if defined(CONFIG_EXEC_PAGE_PROFILE) && defined(CONFIG_EXT4_FS)
+-/* Built-in ext4 experiment only. Keep the filesystem write fault handler. */
+-extern vm_fault_t exec_profile_map_pages(struct vm_fault *, pgoff_t, pgoff_t);
+-
+-const struct vm_operations_struct ext4_profile_vm_ops = {
+-	.fault		= filemap_fault,
+-	.map_pages	= exec_profile_map_pages,
+-	.page_mkwrite	= ext4_page_mkwrite,
+-};
+-
+-const struct vm_operations_struct *const ext4_plain_vm_ops = &ext4_file_vm_ops;
+-#endif
+-
+ static int ext4_file_mmap_prepare(struct vm_area_desc *desc)
+ {
+ 	int ret;
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 15d0dce..2016e37 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3643,16 +3643,11 @@ struct exec_page_note {
+ 	unsigned long bits[];
+ };
+ 
+-struct exec_page_profile {
+-	u32 words, misses;
+-	unsigned long bits[];
+-};
+-
+-static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
++static unsigned long exec_note_mask(const struct elf64_hdr *e,
++				    pgoff_t first, pgoff_t last)
+ {
+ 	const struct elf64_phdr *ph;
+ 	const struct exec_page_note *note;
+-	struct exec_page_profile *p;
+ 	unsigned int count = READ_ONCE(e->e_phnum);
+ 	size_t off = sizeof(*e) + count * sizeof(*ph);
+ 	u32 words;
+@@ -3662,7 +3657,7 @@ static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
+ 	    e->e_ident[EI_CLASS] != ELFCLASS64 || e->e_ident[EI_DATA] != ELFDATA2LSB ||
+ 	    e->e_machine != EM_X86_64 || e->e_phoff != sizeof(*e) ||
+ 	    e->e_phentsize != sizeof(*ph))
+-		return NULL;
++		return 0;
+ 
+ 	ph = (const void *)(e + 1);
+ 	note = (const void *)(ph + count);
+@@ -3671,7 +3666,7 @@ static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
+ 	    note->namesz != 8 || note->descsz != 12 + words * sizeof(long) ||
+ 	    note->type != 1 || memcmp(note->name, "LNXFAPR", 8) ||
+ 	    note->shift != PAGE_SHIFT || note->reserved)
+-		return NULL;
++		return 0;
+ 
+ 	/* Only search for a covering PT_NOTE after matching the profile.
+ 	 * GNU ld can group multiple adjacent notes into one segment.
+@@ -3681,62 +3676,40 @@ static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
+ 		    ph->p_filesz >= struct_size(note, bits, words))
+ 			break;
+ 	if (!count)
+-		return NULL;
+-
+-	p = kmalloc(struct_size(p, bits, words),
+-		    GFP_NOWAIT | __GFP_ACCOUNT | __GFP_NOWARN);
+-	if (p) {
+-		p->words = words;
+-		p->misses = 0;
+-		memcpy(p->bits, note->bits, words * sizeof(long));
+-	}
+-	return p;
++		return 0;
++
++	if (last >= words * BITS_PER_LONG)
++		return 0;
++	return bitmap_read(note->bits, first, last - first + 1);
+ }
+ 
+-static struct exec_page_profile *get_exec_profile(struct file *file)
++static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
++					       pgoff_t *first, pgoff_t *last)
+ {
+-	struct address_space *mapping = file->f_mapping;
+-	struct exec_page_profile *p = NULL;
++	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
++	unsigned long mask = 0;
+ 	struct folio *folio;
+ 
+-	if (i_size_read(mapping->host) < PAGE_SIZE)
+-		return NULL;
++	if (*last - *first >= BITS_PER_LONG ||
++	    vmf->pgoff < *first || vmf->pgoff > *last ||
++	    i_size_read(mapping->host) < PAGE_SIZE)
++		return 0;
++
++	/* Never read from disk or wait for the header. */
+ 	folio = filemap_get_folio(mapping, 0);
+ 	if (IS_ERR(folio))
+-		return NULL;
++		return 0;
+ 	if (folio_trylock(folio)) {
+ 		if (folio->mapping == mapping && !folio->index &&
+ 		    folio_test_uptodate(folio) && !folio_contain_hwpoisoned_page(folio))
+-			p = copy_exec_note(folio_address(folio));
++			mask = exec_note_mask(folio_address(folio), *first, *last);
+ 		folio_unlock(folio);
+ 	}
+ 	folio_put(folio);
+-	return p;
+-}
+-
+-static inline unsigned long exec_profile_mask(struct vm_fault *vmf,
+-					      pgoff_t *first, pgoff_t *last)
+-{
+-	struct vm_area_struct *vma = vmf->vma;
+-	struct exec_page_profile *p = vma->vm_private_data;
+-	unsigned long mask;
+-	u32 misses;
+-
+-	if (!p || !(vma->vm_flags & VM_EXEC) || (vma->vm_flags & VM_SEQ_READ) ||
+-	    *last >= p->words * BITS_PER_LONG || *last - *first >= BITS_PER_LONG ||
+-	    vmf->pgoff < *first || vmf->pgoff > *last)
+-		return 0;
+ 
+-	misses = READ_ONCE(p->misses);
+-	if (misses >= 2)
+-		return 0;
+-	mask = bitmap_read(p->bits, *first, *last - *first + 1);
+-	if (!(mask & BIT(vmf->pgoff - *first))) {
+-		/* A racing miss may delay fallback. Coverage is only a hint. */
+-		if (mask)
+-			WRITE_ONCE(p->misses, misses + 1);
++	/* A mismatch falls back for the entire fault window. */
++	if (!(mask & BIT(vmf->pgoff - *first)))
+ 		return 0;
+-	}
+ 
+ 	*last = *first + __fls(mask);
+ 	*first += __ffs(mask);
+@@ -3998,17 +3971,16 @@ out:
+ 	return ret;
+ }
+ 
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-vm_fault_t exec_profile_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
++vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+-	unsigned long mask = exec_profile_mask(vmf, &first, &last);
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if ((vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
++		unsigned long mask = exec_profile_mask(vmf, &first, &last);
+ 
+-	return map_range(vmf, first, last, mask);
+-}
++		if (mask)
++			return map_range(vmf, first, last, mask);
++	}
+ #endif
+-
+-vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+-{
+ 	return map_range(vmf, first, last, 0);
+ }
+ EXPORT_SYMBOL(filemap_map_pages);
+@@ -4045,41 +4017,6 @@ const struct vm_operations_struct generic_file_vm_ops = {
+ 	.page_mkwrite	= filemap_page_mkwrite,
+ };
+ 
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-const struct vm_operations_struct profiled_file_ops = {
+-	.fault		= filemap_fault,
+-	.map_pages	= exec_profile_map_pages,
+-	.page_mkwrite	= filemap_page_mkwrite,
+-};
+-
+-#ifdef CONFIG_EXT4_FS
+-extern const struct vm_operations_struct *const ext4_plain_vm_ops;
+-#endif
+-
+-void filemap_try_profile(struct file *file, const struct vm_operations_struct **ops,
+-			 void **priv)
+-{
+-	const struct vm_operations_struct *profiled;
+-
+-	if (*priv)
+-		return;
+-	if (*ops == &generic_file_vm_ops)
+-		profiled = &profiled_file_ops;
+-#ifdef CONFIG_EXT4_FS
+-	else if (*ops == ext4_plain_vm_ops)
+-		profiled = &ext4_profile_vm_ops;
+-#endif
+-	else
+-		profiled = shmem_profile_ops(*ops);
+-	if (!profiled)
+-		return;
+-
+-	*priv = get_exec_profile(file);
+-	if (*priv)
+-		*ops = profiled;
+-}
+-#endif
+-
+ /* This is used for a general mmap of a disk file */
+ 
+ int generic_file_mmap(struct file *file, struct vm_area_struct *vma)
+diff --git a/mm/internal.h b/mm/internal.h
+index fce0c72..1561fc2 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1657,31 +1657,4 @@ static inline bool reclaim_pt_is_enabled(unsigned long start, unsigned long end,
+ void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm);
+ int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm);
+ 
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-vm_fault_t exec_profile_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last);
+-extern const struct vm_operations_struct profiled_file_ops;
+-extern const struct vm_operations_struct profile_anon_ops;
+-extern const struct vm_operations_struct profile_shmem_ops;
+-
+-#ifdef CONFIG_EXT4_FS
+-extern const struct vm_operations_struct ext4_profile_vm_ops;
+-#endif
+-
+-/* Teardown must not dereference unrelated drivers' operation tables. */
+-static inline bool vma_has_exec_profile(const struct vm_area_struct *vma)
+-{
+-	return vma->vm_private_data &&
+-		(vma->vm_ops == &profiled_file_ops ||
+-		 vma->vm_ops == &profile_shmem_ops ||
+-#ifdef CONFIG_EXT4_FS
+-		 vma->vm_ops == &ext4_profile_vm_ops ||
+-#endif
+-		 vma->vm_ops == &profile_anon_ops);
+-}
+-
+-const struct vm_operations_struct *shmem_profile_ops(const struct vm_operations_struct *ops);
+-void filemap_try_profile(struct file *file, const struct vm_operations_struct **ops,
+-			 void **priv);
+-#endif
+-
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 671bc87..5a3f0f7 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -282,19 +282,11 @@ EXPORT_SYMBOL_GPL(shmem_mapping);
+ 
+ bool vma_is_anon_shmem(const struct vm_area_struct *vma)
+ {
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if (vma->vm_ops == &profile_anon_ops)
+-		return true;
+-#endif
+ 	return vma->vm_ops == &shmem_anon_vm_ops;
+ }
+ 
+ bool vma_is_shmem(const struct vm_area_struct *vma)
+ {
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if (vma->vm_ops == &profile_shmem_ops)
+-		return true;
+-#endif
+ 	return vma_is_anon_shmem(vma) || vma->vm_ops == &shmem_vm_ops;
+ }
+ 
+@@ -5313,35 +5305,6 @@ static const struct vm_operations_struct shmem_anon_vm_ops = {
+ #endif
+ };
+ 
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-const struct vm_operations_struct profile_shmem_ops = {
+-	.fault		= shmem_fault,
+-	.map_pages	= exec_profile_map_pages,
+-#ifdef CONFIG_NUMA
+-	.set_policy     = shmem_set_policy,
+-	.get_policy     = shmem_get_policy,
+-#endif
+-};
+-
+-const struct vm_operations_struct profile_anon_ops = {
+-	.fault		= shmem_fault,
+-	.map_pages	= exec_profile_map_pages,
+-#ifdef CONFIG_NUMA
+-	.set_policy     = shmem_set_policy,
+-	.get_policy     = shmem_get_policy,
+-#endif
+-};
+-
+-const struct vm_operations_struct *shmem_profile_ops(const struct vm_operations_struct *ops)
+-{
+-	if (ops == &shmem_vm_ops)
+-		return &profile_shmem_ops;
+-	if (ops == &shmem_anon_vm_ops)
+-		return &profile_anon_ops;
+-	return NULL;
+-}
+-#endif
+-
+ int shmem_init_fs_context(struct fs_context *fc)
+ {
+ 	struct shmem_options *ctx;
+diff --git a/mm/vma.c b/mm/vma.c
+index e243f49..abe0da3 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2492,18 +2492,6 @@ static int __mmap_new_vma(struct mmap_state *map, struct vm_area_struct **vmap)
+ 	WARN_ON_ONCE(!arch_validate_flags(map->vm_flags));
+ #endif
+ 
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if ((vma->vm_flags & VM_EXEC) && vma->vm_file &&
+-	    !(vma->vm_flags & (VM_SHARED | VM_WRITE))) {
+-		if (map->vm_ops)
+-			filemap_try_profile(vma->vm_file, &map->vm_ops,
+-					    &map->vm_private_data);
+-		else
+-			filemap_try_profile(vma->vm_file, &vma->vm_ops,
+-					    &vma->vm_private_data);
+-	}
+-#endif
+-
+ 	/* Lock the VMA since it is modified after insertion into VMA tree */
+ 	vma_start_write(vma);
+ 	vma_iter_store_new(vmi, vma);
+@@ -2614,11 +2602,6 @@ static int call_mmap_prepare(struct mmap_state *map)
+ static void set_vma_user_defined_fields(struct vm_area_struct *vma,
+ 		struct mmap_state *map)
+ {
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	/* mmap_prepare can replace the private data of a merged mapping. */
+-	if (vma_has_exec_profile(vma))
+-		kfree(vma->vm_private_data);
+-#endif
+ 	if (map->vm_ops)
+ 		vma->vm_ops = map->vm_ops;
+ 	vma->vm_private_data = map->vm_private_data;
+diff --git a/mm/vma_init.c b/mm/vma_init.c
+index 12d7fd6..3c0b659 100644
+--- a/mm/vma_init.c
++++ b/mm/vma_init.c
+@@ -49,11 +49,6 @@ static void vm_area_init_from(const struct vm_area_struct *src,
+ 	dest->vm_pgoff = src->vm_pgoff;
+ 	dest->vm_file = src->vm_file;
+ 	dest->vm_private_data = src->vm_private_data;
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	/* Prediction state belongs only to the original VMA. */
+-	if (vma_has_exec_profile(src))
+-		dest->vm_private_data = NULL;
+-#endif
+ 	vm_flags_init(dest, src->vm_flags);
+ 	memcpy(&dest->vm_page_prot, &src->vm_page_prot,
+ 	       sizeof(dest->vm_page_prot));
+@@ -153,10 +148,5 @@ void vm_area_free(struct vm_area_struct *vma)
+ 	vma_numab_state_free(vma);
+ 	free_anon_vma_name(vma);
+ 	vma_pfnmap_track_ctx_release(vma);
+-#ifdef CONFIG_EXEC_PAGE_PROFILE
+-	/* A vm_ops->close hook would prevent normal VMA merging. */
+-	if (vma_has_exec_profile(vma))
+-		kfree(vma->vm_private_data);
+-#endif
+ 	kmem_cache_free(vm_area_cachep, vma);
+ }
+
+From 5e355b3a3e1ecd3e8b0f68a089a29ad1bb63d453 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:32:36 -0800
+Subject: [PATCH 2/4] mm: gate cached note lookup on a positive address_space
+ hint
+
+Reserve mapping flags bit 11 locally for this Linux 6.18 test. An exec mmap checks the cached file header once. Each eligible fault checks the current bytes if this mapping ever carried a recognized note. No bitmap pointer or filesystem-specific callback is retained.
+---
+ mm/filemap.c  | 37 +++++++++++++++++++++++++++++--------
+ mm/internal.h |  6 ++++++
+ mm/vma.c      |  5 +++++
+ 3 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 2016e37..c2183ef 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3678,21 +3678,21 @@ static unsigned long exec_note_mask(const struct elf64_hdr *e,
+ 	if (!count)
+ 		return 0;
+ 
++	/* A zero-length probe asks only whether the format matches. */
++	if (first > last)
++		return 1;
+ 	if (last >= words * BITS_PER_LONG)
+ 		return 0;
+ 	return bitmap_read(note->bits, first, last - first + 1);
+ }
+ 
+-static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+-					       pgoff_t *first, pgoff_t *last)
++static unsigned long cached_exec_mask(struct address_space *mapping,
++				      pgoff_t first, pgoff_t last)
+ {
+-	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
+ 	unsigned long mask = 0;
+ 	struct folio *folio;
+ 
+-	if (*last - *first >= BITS_PER_LONG ||
+-	    vmf->pgoff < *first || vmf->pgoff > *last ||
+-	    i_size_read(mapping->host) < PAGE_SIZE)
++	if (i_size_read(mapping->host) < PAGE_SIZE)
+ 		return 0;
+ 
+ 	/* Never read from disk or wait for the header. */
+@@ -3702,11 +3702,31 @@ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+ 	if (folio_trylock(folio)) {
+ 		if (folio->mapping == mapping && !folio->index &&
+ 		    folio_test_uptodate(folio) && !folio_contain_hwpoisoned_page(folio))
+-			mask = exec_note_mask(folio_address(folio), *first, *last);
++			mask = exec_note_mask(folio_address(folio), first, last);
+ 		folio_unlock(folio);
+ 	}
+ 	folio_put(folio);
+ 
++	return mask;
++}
++
++/* Positive hint only. Revalidate on every use, including after writes. */
++void filemap_check_exec_note(struct address_space *mapping)
++{
++	if (!test_bit(AS_EXEC_NOTE, &mapping->flags) &&
++	    cached_exec_mask(mapping, 1, 0))
++		set_bit(AS_EXEC_NOTE, &mapping->flags);
++}
++
++static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
++					       pgoff_t *first, pgoff_t *last)
++{
++	unsigned long mask;
++
++	if (*last - *first >= BITS_PER_LONG ||
++	    vmf->pgoff < *first || vmf->pgoff > *last)
++		return 0;
++	mask = cached_exec_mask(vmf->vma->vm_file->f_mapping, *first, *last);
+ 	/* A mismatch falls back for the entire fault window. */
+ 	if (!(mask & BIT(vmf->pgoff - *first)))
+ 		return 0;
+@@ -3974,7 +3994,8 @@ out:
+ vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-	if ((vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
++	if (unlikely(test_bit(AS_EXEC_NOTE, &vmf->vma->vm_file->f_mapping->flags)) &&
++	    (vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
+ 		unsigned long mask = exec_profile_mask(vmf, &first, &last);
+ 
+ 		if (mask)
+diff --git a/mm/internal.h b/mm/internal.h
+index 1561fc2..7e3ce19 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1657,4 +1657,10 @@ static inline bool reclaim_pt_is_enabled(unsigned long start, unsigned long end,
+ void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm);
+ int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm);
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++/* Experimental allocation in the gap before AS_FOLIO_ORDER_MIN. */
++#define AS_EXEC_NOTE 11
++void filemap_check_exec_note(struct address_space *mapping);
++#endif
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/vma.c b/mm/vma.c
+index abe0da3..ed2c0e4 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2526,6 +2526,11 @@ static void __mmap_complete(struct mmap_state *map, struct vm_area_struct *vma)
+ 	struct mm_struct *mm = map->mm;
+ 	vm_flags_t vm_flags = vma->vm_flags;
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if ((vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE)) == VM_EXEC &&
++	    vma->vm_file && vma->vm_ops && vma->vm_ops->map_pages == filemap_map_pages)
++		filemap_check_exec_note(vma->vm_file->f_mapping);
++#endif
+ 	perf_event_mmap(vma);
+ 
+ 	/* Unmap any existing mapping in the area. */
+
+From c5662b41c0e6beeeaa371dbc8ac441d24ae75309 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:32:36 -0800
+Subject: [PATCH 3/4] tools/mm: exercise all 14368 windows in a four-word ELF
+ bitmap
+
+---
+ tools/mm/exec-profile/test.sh | 32 ++++++++++++++++++++++++--------
+ 1 file changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/tools/mm/exec-profile/test.sh b/tools/mm/exec-profile/test.sh
+index 390aea8..2e8996b 100644
+--- a/tools/mm/exec-profile/test.sh
++++ b/tools/mm/exec-profile/test.sh
+@@ -6,7 +6,8 @@ kit=$(cd "$(dirname "$0")" && pwd)
+ work=$(mktemp -d)
+ trap 'rm -rf "$work"' EXIT
+ export PYTHONPATH="$kit" PYTHONDONTWRITEBYTECODE=1
+-sed -n '/^struct exec_page_note {/,/^static struct exec_page_profile \*get_exec_profile(/{ /^static struct exec_page_profile \*get_exec_profile(/!p; }' mm/filemap.c > "$work/parser.h"
++sed -n '/^struct exec_page_note {/,/^static .*cached_exec_mask(\|^static noinline unsigned long exec_profile_mask(/{ /^static .*cached_exec_mask(\|^static noinline unsigned long exec_profile_mask(/!p; }' mm/filemap.c > "$work/parser.h"
++sed -n '/^unsigned long bitmap_read(/,/^}/p' include/linux/bitmap.h > "$work/bits.h"
+ cd "$work"
+ cat > check.c <<'END'
+ #include <elf.h>
+@@ -20,26 +21,41 @@ typedef uint32_t u32;
+ #define PAGE_SIZE 4096
+ #define PAGE_SHIFT 12
+ #define struct_size(p,f,n) (sizeof(*(p)) + (n) * sizeof((p)->f[0]))
+-#define kmalloc(n,flags) malloc(n)
++typedef unsigned long pgoff_t;
++#define BITS_PER_LONG 64
++#define BIT_WORD(i) ((i) / 64)
++#define BITMAP_LAST_WORD_MASK(n) (~0UL >> (-(n) & 63))
++#define BITMAP_FIRST_WORD_MASK(n) (~0UL << ((n) & 63))
++#define unlikely(x) (x)
++#include "bits.h"
+ #include "parser.h"
+ int main(void)
+ {
+     _Alignas(8) unsigned char buf[4096];
+     assert(fread(buf, 1, sizeof(buf), stdin) == sizeof(buf));
+     Elf64_Ehdr *h = (void *)buf;
+-    struct exec_page_profile *p = copy_exec_note(h);
+-    assert(p && p->words == 4 && p->bits[0] == 2);
+-    free(p);
++    assert(exec_note_mask(h, 0, 63) == 2);
++    assert(exec_note_mask(h, 1, 1) == 1);
++    assert(exec_note_mask(h, 256, 256) == 0);
+     Elf64_Phdr *ph = (void *)(h+1);
+     struct exec_page_note *note = (void *)(ph+h->e_phnum);
++    for (unsigned i = 0; i < 4; ++i)
++        note->bits[i] = 0x8b000a0000004335UL ^ (1UL << i);
++    for (unsigned i = 0; i < 256; ++i) {
++        unsigned long want = 0;
++        for (unsigned j = i; j < 256 && j < i+64; ++j) {
++            want |= ((note->bits[j/64] >> (j%64)) & 1UL) << (j-i);
++            assert(exec_note_mask(h,i,j) == want);
++        }
++    }
+     note->words = UINT32_MAX;
+-    assert(!copy_exec_note(h));
++    assert(!exec_note_mask(h, 0, 63));
+     note->words = 4;
+     for (int i=0; i<h->e_phnum; ++i)
+         if (ph[i].p_type == PT_NOTE) ph[i].p_filesz = 1;
+-    assert(!copy_exec_note(h));
++    assert(!exec_note_mask(h, 0, 63));
+     h->e_phnum = UINT16_MAX;
+-    assert(!copy_exec_note(h));
++    assert(!exec_note_mask(h, 0, 63));
+ }
+ END
+ sed -i 's/struct elf64_hdr/Elf64_Ehdr/g;s/struct elf64_phdr/Elf64_Phdr/g' parser.h
+
+From 256514c6f2c664e96c92c5bc1afa5c9d175ebc1b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:42:11 -0800
+Subject: [PATCH 4/4] tools/mm: compare stock and generic lookup strategies on
+ identical images
+
+---
+ tools/mm/exec-profile/README.md               |   4 +-
+ tools/mm/exec-profile/compare/README.md       | 100 ++++++++++
+ tools/mm/exec-profile/compare/apps            |   6 +
+ tools/mm/exec-profile/compare/boot            |   6 +
+ tools/mm/exec-profile/compare/bootstrap.py    |  14 ++
+ tools/mm/exec-profile/compare/compare-apps.sh |  19 ++
+ tools/mm/exec-profile/compare/controls.txt    |  28 +++
+ tools/mm/exec-profile/compare/gated.csv       |  12 ++
+ tools/mm/exec-profile/compare/generic.csv     |  12 ++
+ tools/mm/exec-profile/compare/image.py        |  31 +++
+ tools/mm/exec-profile/compare/native.c        |  48 +++++
+ tools/mm/exec-profile/compare/native.csv      | 180 ++++++++++++++++++
+ tools/mm/exec-profile/compare/node-only.c     |  82 ++++++++
+ tools/mm/exec-profile/compare/report.py       |  36 ++++
+ tools/mm/exec-profile/compare/summarize.py    |  37 ++++
+ tools/mm/exec-profile/compare/unprofiled.c    |  83 ++++++++
+ .../mm/exec-profile/compare/versus-stock.csv  |  23 +++
+ 17 files changed, 719 insertions(+), 2 deletions(-)
+ create mode 100644 tools/mm/exec-profile/compare/README.md
+ create mode 100644 tools/mm/exec-profile/compare/apps
+ create mode 100644 tools/mm/exec-profile/compare/boot
+ create mode 100644 tools/mm/exec-profile/compare/bootstrap.py
+ create mode 100644 tools/mm/exec-profile/compare/compare-apps.sh
+ create mode 100644 tools/mm/exec-profile/compare/controls.txt
+ create mode 100644 tools/mm/exec-profile/compare/gated.csv
+ create mode 100644 tools/mm/exec-profile/compare/generic.csv
+ create mode 100644 tools/mm/exec-profile/compare/image.py
+ create mode 100644 tools/mm/exec-profile/compare/native.c
+ create mode 100644 tools/mm/exec-profile/compare/native.csv
+ create mode 100644 tools/mm/exec-profile/compare/node-only.c
+ create mode 100644 tools/mm/exec-profile/compare/report.py
+ create mode 100644 tools/mm/exec-profile/compare/summarize.py
+ create mode 100644 tools/mm/exec-profile/compare/unprofiled.c
+ create mode 100644 tools/mm/exec-profile/compare/versus-stock.csv
+
+diff --git a/tools/mm/exec-profile/README.md b/tools/mm/exec-profile/README.md
+index e04428c..0f9e368 100644
+--- a/tools/mm/exec-profile/README.md
++++ b/tools/mm/exec-profile/README.md
+@@ -11,7 +11,7 @@ userspace parser and link checks from the source root, use
+ 
+     sh tools/mm/exec-profile/test.sh
+ 
+-The harness extracts the parser, substitutes userspace allocation and ELF
++The harness extracts the parser and bitmap reader, substitutes ELF
+ types and runs with UBSan. It does not exercise faults or VMA lifetime.
+ 
+ With GNU ld.bfd 2.44 and GCC, generate a fixed-size placeholder, train on
+@@ -28,4 +28,4 @@ file pages. Choose enough for the largest hot file offset. Verify that the
+ full note fits in page zero, and compare executable LOAD offsets, addresses
+ and bytes as in test.sh. Discard the profile if any differ. Use an unmodified
+ kernel for training since a placeholder contains an empty bitmap.
+-The linker variant has not been booted or performance tested.
++See compare for subsequent kernel boots and performance tests.
+diff --git a/tools/mm/exec-profile/compare/README.md b/tools/mm/exec-profile/compare/README.md
+new file mode 100644
+index 0000000..7b3eff5
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/README.md
+@@ -0,0 +1,100 @@
++# Comparing generic filemap profiles with the filesystem pilot
++
++Use Linux v6.18 and apply linux-startup.patch and linux-disk-profiles.patch
++in order. Apply the comparison series with git am. The first commit replaces
++the filesystem pilot with generic filemap code. The second adds the optional
++positive hint experiment. The rest supply tests and measurements.
++For the two-file version alone on pristine v6.18 use linux-filemap.patch
++instead of the entire series. Do not stack that standalone diff with the series.
++
++The generic version looks up page zero for eligible private executable
++fault-around windows. It never retains a pointer to the file contents.
++An absent, locked, malformed or nonmatching note leaves the ordinary window.
++The bitmap influences speculative mapping only. Both variants drop the old
++per-VMA mismatch counter. Large folios can still map more pages than the
++bitmap selects. No native kernel tests, module build matrix, concurrency
++stress or other architectures have been covered.
++
++The gated variant records a positive hint on eligible executable mmap and
++checks the note again on use. A stale hint can cause extra lookups until
++the mapping is destroyed. A missing header at mmap time can prevent any
++benefit. This pilot uses the gap at bit 11 of address_space flags in v6.18.
++A maintained interface would need a centrally reserved flag and review of
++the mapping lifetime and locking rules. Both versions are experiments.
++
++## Reproduce
++
++Use the disk/README.md build instructions. Keep three bzImage copies named
++stock.bz (pristine Linux), generic.bz (first comparison commit) and gated.bz
++(second commit). Use the same config except for the experimental option
++which is absent from pristine Linux. From the full series, run the parser
++test with sh tools/mm/exec-profile/test.sh. It includes the kernel bitmap
++reader and checks each of 14,368 valid bit windows on each of three ELFs.
++
++From a new copy of disk/ use PROFILE=union CROSS=1 bash run.sh with
++KIMAGE set to an absolute kernel image. The original study reused the
++identical initramfs and disks for every kernel. To repeat with the same
++images, source the boot function in run.sh and issue the drive invocation
++from runs() in both the ordinary directory and cross/. Name logs by kernel
++and boot number, e.g. generic-1.log through generic-3.log in each directory.
++Use the same names for stock and gated. From that directory run
++
++    python3 ../compare/summarize.py generic gated
++    python3 analyze.py generic-?.log cross/generic-?.log
++    python3 analyze.py gated-?.log cross/gated-?.log
++
++The first command compares pooled arm medians against the same executable
++on stock. The others use paired active versus inactive changes on one kernel.
++An inactive file differs by one note-owner byte. The RAM arm always uses
++its original byte ordering. Disk positions are swapped for the cross boots.
++No cold latency claims should be drawn from an emulated block device.
++
++For the unprofiled smoke tests run bash compare-apps.sh in a clean copy
++of compare/ with disk/ beside it, the three named kernels present, KERNEL
++pointing at a built tree and COMPACT pointing to the inactive Bash file.
++The legacy task label compact denotes that inactive control here. These
++tests use Debian 13, Python 3.13, Git, Bash and Node on PATH. Use disposable
++directories as the generator writes init, manifest, passwd and HEAD.
++The Node-only rerun uses the same command with a smaller initramfs.
++
++For the native host control use gcc -O2 native.c -o native and invoke
++
++    ./native /path/to/original/bash /path/to/plain /path/to/noted >native.csv
++    python3 bootstrap.py
++    python3 report.py
++
++The three arms are ordinary, inactive and active. Each batch uses 60 vfork
++and exec launches in a small environment. Arm order rotates over all six
++permutations. CPU is child user plus system time. Block bootstrap resamples
++ten six-round blocks. The stock host ignores the note. This can only test
++the cost of changing ELF layout. The host was shared with running VMs.
++
++## Interpretation
++
++Eighteen measured boots yielded 8,712 Bash rows on a single emulated
++x86-64 processor, including 6 boots per kernel. QEMU TCG used instruction
++counting with shift 2. CPU is guest accounting, RSS is summed smaps RSS
++at exit with a stop library. No claims about host RAM reclaimed or native
++kernel speed follow from these data.
++
++With the positive hint, ext4 warm startup had 2610 KiB RSS versus 2870
++on stock with the same active file, with 2.91% lower median guest CPU.
++The more conservative within-kernel comparison was 2910 to 2610 KiB
++and 1.87% lower paired CPU. Boot medians ranged from -2.32% to -1.28%.
++On the held-out function workload paired CPU was +0.06% with five more
++minor faults. After eviction ext4 boot CPU changes ranged from -9.14%
++to +9.01%. Neither result justifies a speedup claim.
++
++Each kernel completed 448 synthetic rows and 64 lifetime iterations.
++In the matched sparse test, mean pages present dropped from 760 to 64
++with 47.5 minor faults in both arms. For a dense scan with a sparse
++profile both new variants averaged 69.75 faults versus 64.9375 stock.
++This is a real regression in fault count. The previous filesystem pilot
++averaged 65.9375 by tracking mismatches. The two new variants produced
++byte-identical PROBE rows. A per-window fallback needs further work.
++
++The unprofiled Node change of +3.65% in the five-launch generic sample
++did not persist in the separate 16-launch Node test (-0.77% generic,
++-0.79% gated). Small samples and emulation cannot rule out regressions.
++The native host control ran 10,800 measured launches on stock Linux
++6.18.64. Its block-bootstrap intervals all included zero.
+diff --git a/tools/mm/exec-profile/compare/apps b/tools/mm/exec-profile/compare/apps
+new file mode 100644
+index 0000000..ca4b4da
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/apps
+@@ -0,0 +1,6 @@
++set -eu
++rc=0
++IMAGE=apps.cpio KIMAGE=$1.bz timeout 900 bash boot tsc_early_khz=1000000 tsc=reliable >"$1.apps" 2>&1 || rc=$?
++test $rc = 1
++grep '^FINISHED' "$1.apps"
++test "$(grep -c ^ROW "$1.apps")" = 35
+diff --git a/tools/mm/exec-profile/compare/boot b/tools/mm/exec-profile/compare/boot
+new file mode 100644
+index 0000000..4d1206b
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/boot
+@@ -0,0 +1,6 @@
++#!/bin/bash
++set -eu
++if [ -f ./env ]; then . ./env; fi
++share=/usr/share
++if [ -d "$PWD/tools/usr/share/qemu" ]; then share=$PWD/tools/usr/share; fi
++exec qemu-system-x86_64 -icount shift=2,sleep=off -machine pc,accel=tcg -cpu max -smp 1 -m 1024 -no-reboot -nographic -nodefaults -serial stdio -monitor none -L "${QEMUDIR:-$share/qemu}" -bios "${BIOS:-$share/seabios/bios-256k.bin}" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "${KIMAGE:-linux-6.18/arch/x86/boot/bzImage}" -initrd "${IMAGE:-root.cpio}" -append "console=ttyS0 earlyprintk=serial nokaslr panic=-1 random.trust_cpu=on $*"
+diff --git a/tools/mm/exec-profile/compare/bootstrap.py b/tools/mm/exec-profile/compare/bootstrap.py
+new file mode 100644
+index 0000000..b623f97
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/bootstrap.py
+@@ -0,0 +1,14 @@
++"""Paired block-bootstrap intervals for the host control, in percent."""
++import csv
++import random
++from statistics import median
++
++rows=list(csv.reader(open("native.csv")))
++values={(int(r[0]),int(r[1])):float(r[2]) for r in rows}
++rng=random.Random(6501)
++print("arm,base,median_pct,low_pct,high_pct")
++for a,b in [(1,0),(2,0),(2,1)]:
++    diffs=[100*(values[i,a]/values[i,b]-1) for i in range(60)]
++    blocks=[diffs[i:i+6] for i in range(0,60,6)]
++    dist=sorted(median(sum(rng.choices(blocks,k=10),[])) for _ in range(10000))
++    print(a,b,*[round(x,2) for x in (median(diffs),dist[249],dist[9749])],sep=",")
+diff --git a/tools/mm/exec-profile/compare/compare-apps.sh b/tools/mm/exec-profile/compare/compare-apps.sh
+new file mode 100644
+index 0000000..2d99bc9
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/compare-apps.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# Work in an isolated copy of compare/ and supply three kernel images.
++set -eu
++: "${COMPACT:?use the inactive union-profile Bash binary}" "${KERNEL:?built Linux source}"
++ln -s "$KERNEL/usr/gen_init_cpio" gen_init_cpio
++gcc -static -O2 unprofiled.c -o init
++gcc -O2 -shared -fPIC ../disk/stop.c -o stop.so
++IMAGE=apps.cpio python3 image.py
++for k in stock generic gated; do bash apps "$k"; done
++gcc -O2 -static node-only.c -o init
++sed -e '/^file /{ /file \/init /b; /file \/bin\/node /b; /file \/lib/b; /file \/etc/b; d; }' manifest >node.manifest
++./gen_init_cpio -o nonly.cpio node.manifest
++for k in stock generic gated; do
++    rc=0
++    IMAGE=nonly.cpio KIMAGE=$k.bz timeout 900 bash boot tsc_early_khz=1000000 tsc=reliable >"$k.nonly" 2>&1 || rc=$?
++    test "$rc" = 1
++    grep '^FINISHED' "$k.nonly"
++    test "$(grep -c ^ROW "$k.nonly")" = 16
++done
+diff --git a/tools/mm/exec-profile/compare/controls.txt b/tools/mm/exec-profile/compare/controls.txt
+new file mode 100644
+index 0000000..9a2e721
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/controls.txt
+@@ -0,0 +1,28 @@
++host,us,paired_change_pct,minor_faults
++ordinary,4155.49,0.0,305.38
++inactive,4107.61,-2.31,305.38
++active,4137.7,-2.77,305.38
++kernel,app,us,change_pct,rss_kib
++stock,bash,11533,0.0,3214.0
++stock,compact,9744,0.0,3110.0
++stock,python,285708,0.0,9406.0
++stock,git,8067,0.0,3782.0
++stock,node,439773,0.0,38802.0
++generic,bash,11554,0.18,3318.0
++generic,compact,9643,-1.04,3066.0
++generic,python,285168,-0.19,9352.0
++generic,git,8030,-0.46,3712.0
++generic,node,455811,3.65,38736.0
++gated,bash,11433,-0.87,3208.0
++gated,compact,9562,-1.87,3144.0
++gated,python,285038,-0.23,9388.0
++gated,git,7960,-1.33,3818.0
++gated,node,441398,0.37,38854.0
++kernel,node_only_us,change_pct,median_minor_faults
++stock,446029.5,0.0,2799.5
++generic,442607.0,-0.77,2801.0
++gated,442507.0,-0.79,2799.0
++arm,base,median_pct,low_pct,high_pct
++1,0,-2.31,-11.2,2.49
++2,0,-2.77,-5.76,0.79
++2,1,5.17,-4.45,11.13
+diff --git a/tools/mm/exec-profile/compare/gated.csv b/tools/mm/exec-profile/compare/gated.csv
+new file mode 100644
+index 0000000..0d95cd0
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/gated.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17004.0,16810.5,-0.64,-1.27,-0.4,126.0,126.0,2874.0,2612.0,1916.0,1648.0,2.0,2.0
++ext2-function,7612.5,7629.5,0.21,-0.68,1.07,129.0,134.0,2888.0,2736.0,1908.0,1760.0,0.0,0.0
++ext2-startup,7220.0,7076.0,-2.03,-2.28,-1.58,127.0,127.0,2862.0,2606.0,1908.0,1656.0,0.0,0.0
++ext2-work,14071.0,13962.0,-0.8,-1.21,-0.67,129.0,128.5,2884.0,2618.0,1920.0,1660.0,0.0,0.0
++ext4-evict,15229.5,15659.0,0.04,-9.14,9.01,126.0,126.0,2866.0,2614.0,1910.0,1656.0,2.0,2.0
++ext4-function,7624.0,7629.0,0.06,-0.28,0.32,129.0,134.0,2872.0,2728.0,1906.0,1758.0,0.0,0.0
++ext4-startup,7208.0,7094.0,-1.87,-2.32,-1.28,127.0,127.0,2910.0,2610.0,1944.0,1666.0,0.0,0.0
++ext4-work,14069.5,13965.0,-0.8,-0.96,-0.52,128.0,128.0,2892.0,2616.0,1916.0,1644.0,0.0,0.0
++ram-function,7617.0,7623.0,0.05,-0.22,0.45,129.0,134.0,2882.0,2754.0,1906.0,1778.0,0.0,0.0
++ram-startup,7219.0,7099.5,-1.76,-2.17,-1.28,127.0,127.0,2866.0,2608.0,1912.0,1648.0,0.0,0.0
++ram-work,14070.0,13951.0,-0.86,-1.05,-0.74,129.0,128.0,2890.0,2620.0,1912.0,1652.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/generic.csv b/tools/mm/exec-profile/compare/generic.csv
+new file mode 100644
+index 0000000..856f0f7
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/generic.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17013.5,16951.0,-0.34,-1.37,0.04,126.0,126.5,2870.0,2608.0,1920.0,1672.0,2.0,2.0
++ext2-function,7666.5,7655.0,-0.25,-0.35,-0.01,129.0,134.0,2888.0,2730.0,1924.0,1756.0,0.0,0.0
++ext2-startup,7248.0,7113.5,-1.99,-2.47,-1.2,127.0,127.0,2880.0,2586.0,1920.0,1602.0,0.0,0.0
++ext2-work,14124.0,13985.5,-0.97,-1.14,-0.87,129.0,129.0,2884.0,2606.0,1910.0,1648.0,0.0,0.0
++ext4-evict,15296.5,15877.0,-0.53,-9.94,9.83,126.0,127.0,2882.0,2602.0,1924.0,1626.0,2.0,2.0
++ext4-function,7669.0,7664.5,0.0,-0.29,0.17,129.0,134.0,2892.0,2724.0,1912.0,1752.0,0.0,0.0
++ext4-startup,7248.5,7133.0,-1.58,-1.97,-1.18,127.0,127.0,2866.0,2608.0,1910.0,1652.0,0.0,0.0
++ext4-work,14142.0,13983.0,-1.05,-1.25,-0.9,129.0,129.0,2882.0,2620.0,1916.0,1650.0,0.0,0.0
++ram-function,7670.0,7652.0,-0.38,-0.61,-0.05,130.0,134.0,2886.0,2730.0,1912.0,1750.0,0.0,0.0
++ram-startup,7271.0,7116.0,-1.97,-2.39,-1.69,127.0,128.0,2854.0,2612.0,1864.0,1652.0,0.0,0.0
++ram-work,14125.0,13974.5,-1.14,-1.35,-0.87,128.0,129.0,2886.0,2614.0,1920.0,1644.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/compare/image.py b/tools/mm/exec-profile/compare/image.py
+new file mode 100644
+index 0000000..918ad06
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/image.py
+@@ -0,0 +1,31 @@
++from pathlib import Path as P
++import subprocess as sp,os,shutil,re
++dirs=set();files={}
++def directory(n):
++ if n in dirs or n=='/':return
++ directory(str(P(n).parent));dirs.add(n)
++def file(n,path):
++ directory(str(P(n).parent))
++ assert P(path).is_file(),path
++ files[n]=str(P(path).resolve())
++for d in '/dev /sys /proc /tmp /work /sys/kernel/debug /etc /work/.git/objects /work/.git/refs/heads'.split():directory(d)
++P('HEAD').write_text('ref: refs/heads/main\n')
++P('passwd').write_text('root:x:0:0:root:/tmp:/bin/bash\n')
++file('/work/.git/HEAD','HEAD');file('/etc/passwd','passwd')
++node=shutil.which('node')
++for n,b in [('/bin/bash','/usr/bin/bash'),('/usr/bin/python3.13','/usr/bin/python3.13'),('/bin/node',node),('/bin/git','/usr/bin/git'),('/bin/compact',os.environ.get('COMPACT','../compact'))]:
++ file(n,b)
++ for dep in re.findall(r'(/\S+) \(0x',sp.check_output(['ldd',b],text=True)):
++  file(dep,dep)
++for p in P('/usr/lib/python3.13').rglob('*'):
++ if p.is_file() and p.suffix in ('.py','.so') and 'test' not in p.parts:
++  file(str(p),p)
++for p in P('/usr/lib/locale/C.utf8').rglob('*'):
++ if p.is_file():file(str(p),p)
++file('/init','init');file('/stop.so','stop.so')
++with open('manifest' ,'w') as f:
++ for d in sorted(dirs): print('dir',d,'0755 0 0',file=f)
++ print('nod /dev/console 0600 0 0 c 5 1',file=f)
++ for n,p in sorted(files.items()):print('file',n,p,'0755 0 0',file=f)
++ print('slink /bin/sh /bin/bash 0777 0 0',file=f)
++sp.run(['./gen_init_cpio','-o',os.environ['IMAGE'],'manifest'],check=True)
+diff --git a/tools/mm/exec-profile/compare/native.c b/tools/mm/exec-profile/compare/native.c
+new file mode 100644
+index 0000000..a53e70f
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/native.c
+@@ -0,0 +1,48 @@
++#define _GNU_SOURCE
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <stdint.h>
++
++static char *environment[31] = {"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8",
++    "SHELL=/bin/bash", "TERM=dumb", "TZ=UTC", "PYTHONDONTWRITEBYTECODE=1",
++    "GIT_CONFIG_NOSYSTEM=1"};
++static char *args[] = {"bash", "--norc", "-c", ":", NULL};
++
++static void batch(char *path, int round, int arm, int n)
++{
++    long us=0, faults=0;
++    for (int i=0;i<n;i++) {
++        int s;
++        struct rusage r;
++        pid_t p=vfork();
++        if (!p) { execve(path,args,environment); _exit(127); }
++        if (p<0 || wait4(p,&s,0,&r)!=p || s) exit(1);
++        us+=r.ru_utime.tv_usec+r.ru_stime.tv_usec+
++            (r.ru_utime.tv_sec+r.ru_stime.tv_sec)*1000000L;
++        faults+=r.ru_minflt;
++    }
++    if (round>=0) printf("%d,%d,%.4f,%.4f\n",round,arm,(double)us/n,(double)faults/n);
++}
++int main(int argc,char **argv)
++{
++    if(argc!=4) return 2;
++    char vars[22][60];
++    for (int i=0;i<22;i++) {
++        snprintf(vars[i],60,"V%d=%040d",i,1);
++        environment[8+i]=vars[i];
++    }
++    cpu_set_t cpus;
++    CPU_ZERO(&cpus);
++    CPU_SET(sched_getcpu(),&cpus);
++    if(sched_setaffinity(0,sizeof(cpus),&cpus)) return 3;
++    for(int arm=0;arm<3;arm++)batch(argv[1+arm],-1,arm,15);
++    for(int i=0;i<60;i++)
++        for(int j=0;j<3;j++){
++            int arm=(i+(i%2 ? 2*j : j))%3;
++            batch(argv[1+arm],i,arm,60);
++        }
++}
+diff --git a/tools/mm/exec-profile/compare/native.csv b/tools/mm/exec-profile/compare/native.csv
+new file mode 100644
+index 0000000..751ca07
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/native.csv
+@@ -0,0 +1,180 @@
++0,0,3414.5167,305.3833
++0,1,2932.7500,305.4667
++0,2,3061.0667,305.4833
++1,1,3551.6667,305.3000
++1,0,4735.6833,305.4667
++1,2,3763.5500,305.3500
++2,2,3993.8167,305.4500
++2,0,4179.3833,305.4833
++2,1,4208.0167,305.3167
++3,0,4505.0667,305.6167
++3,2,4356.9000,305.2667
++3,1,3793.3833,305.3833
++4,1,3889.6667,305.4333
++4,2,3030.3500,305.3000
++4,0,3569.6833,305.3500
++5,2,3908.7333,305.3667
++5,1,3075.4000,305.3167
++5,0,2463.3167,305.4833
++6,0,3131.0833,305.3500
++6,1,3245.9500,305.3000
++6,2,3138.2833,305.4333
++7,1,4678.0833,305.7167
++7,0,3363.3000,305.3333
++7,2,3257.6333,305.5167
++8,2,3495.4667,305.2667
++8,0,3581.6167,305.4167
++8,1,3145.1167,305.2333
++9,0,3561.3667,305.2167
++9,2,3406.1833,305.3500
++9,1,3519.2333,305.4833
++10,1,3725.9167,305.1833
++10,2,5214.1667,305.3333
++10,0,4149.8500,305.3667
++11,2,4084.1833,305.2667
++11,1,4740.8000,305.2167
++11,0,4986.6667,305.4500
++12,0,4238.7333,305.3667
++12,1,5575.6667,305.3333
++12,2,3075.3667,305.4500
++13,1,3564.5167,305.4333
++13,0,3459.8333,305.3833
++13,2,3019.1167,305.3667
++14,2,8492.4500,305.4333
++14,0,6332.3000,305.2333
++14,1,4031.8833,305.4000
++15,0,4493.7333,305.3833
++15,2,5471.0833,305.4500
++15,1,3585.1167,305.3167
++16,1,6176.7667,305.3000
++16,2,3223.2000,305.3000
++16,0,4161.1333,305.3833
++17,2,3846.7000,305.2833
++17,1,3515.4833,305.5000
++17,0,4101.7333,305.2500
++18,0,4429.7000,305.5333
++18,1,4478.8667,305.4500
++18,2,5950.3833,305.2667
++19,1,6184.9833,305.1667
++19,0,5330.4167,305.3833
++19,2,6667.7833,305.3833
++20,2,4486.1500,305.4833
++20,0,4694.2167,305.2833
++20,1,3936.9167,305.5333
++21,0,3765.4333,305.5500
++21,2,4126.0500,305.1833
++21,1,5996.5333,305.3333
++22,1,8041.7667,305.4833
++22,2,6061.1667,305.6500
++22,0,7672.3500,305.4000
++23,2,5246.1000,305.3333
++23,1,3660.7000,305.4333
++23,0,3578.4833,305.5500
++24,0,3741.5667,305.3500
++24,1,3284.1333,305.5167
++24,2,3241.6000,305.2667
++25,1,5622.6000,305.3333
++25,0,4581.8333,305.4667
++25,2,5340.1667,305.4500
++26,2,4598.2333,305.4667
++26,0,5103.3333,305.5167
++26,1,3898.4667,305.2667
++27,0,3140.8833,305.4667
++27,2,2803.2833,305.3000
++27,1,3663.4667,305.4833
++28,1,4183.3333,305.2000
++28,2,3396.3333,305.3333
++28,0,3010.3333,305.4333
++29,2,3176.8667,305.5500
++29,1,2123.3167,305.3167
++29,0,3382.3000,305.3167
++30,0,5156.5500,305.2833
++30,1,4871.6667,305.3833
++30,2,3274.0833,305.3333
++31,1,4418.6833,305.4333
++31,0,3485.0500,305.2667
++31,2,3681.5167,305.6000
++32,2,7086.9500,305.2667
++32,0,6502.6167,305.5000
++32,1,10813.5833,305.2833
++33,0,7404.6000,305.2167
++33,2,3465.7500,305.3833
++33,1,4651.3333,305.3833
++34,1,3496.7500,305.1833
++34,2,4385.8333,305.4167
++34,0,5047.7167,305.3167
++35,2,3488.9333,305.5500
++35,1,3651.2333,305.4500
++35,0,3472.2667,305.3333
++36,0,4302.0333,305.3667
++36,1,3410.4833,305.6833
++36,2,4680.5500,305.1667
++37,1,3045.1167,305.2833
++37,0,4225.4333,305.1167
++37,2,4509.9000,305.2667
++38,2,3978.8500,305.3167
++38,0,3608.0833,305.4833
++38,1,5917.9000,305.3833
++39,0,6085.8333,305.3000
++39,2,6133.8333,305.5833
++39,1,5597.8167,305.5167
++40,1,4295.2667,305.2500
++40,2,7307.7167,305.3833
++40,0,9641.3000,305.2833
++41,2,3279.2833,305.5167
++41,1,3318.4667,305.5500
++41,0,3839.1500,305.3000
++42,0,3650.7667,305.4333
++42,1,3849.7333,305.5167
++42,2,5910.9000,305.4333
++43,1,4405.8667,305.4667
++43,0,4074.9333,305.4333
++43,2,3379.3333,305.3667
++44,2,4748.1333,305.1500
++44,0,5078.4500,305.3000
++44,1,5087.9167,305.5167
++45,0,3128.9833,305.3167
++45,2,4149.3500,305.3833
++45,1,5157.4000,305.3167
++46,1,4537.1167,305.2500
++46,2,5112.9000,305.3667
++46,0,4418.4833,305.5000
++47,2,3350.9167,305.3167
++47,1,2941.5500,305.2833
++47,0,3331.8667,305.2167
++48,0,3222.6500,305.3833
++48,1,9486.8333,305.4667
++48,2,3482.2167,305.3667
++49,1,3147.5333,305.4667
++49,0,3758.9000,305.3500
++49,2,4712.3000,305.3833
++50,2,3457.7333,305.4167
++50,0,3373.1167,305.4000
++50,1,3040.8500,305.3667
++51,0,4840.1333,305.3333
++51,2,4433.8167,305.5333
++51,1,3098.8000,305.4667
++52,1,2901.5333,305.4833
++52,2,3165.4167,305.3167
++52,0,3347.6167,305.6667
++53,2,5303.6333,305.4000
++53,1,4467.7500,305.4667
++53,0,12950.7000,305.2667
++54,0,3548.0500,305.4500
++54,1,4261.9000,305.3833
++54,2,4836.9833,305.3833
++55,1,4234.5333,305.4667
++55,0,5378.1833,305.4333
++55,2,6231.2333,305.3333
++56,2,5013.6667,305.2333
++56,0,3440.6167,305.3333
++56,1,4279.0667,305.4333
++57,0,4366.6500,305.5167
++57,2,4311.6833,305.4333
++57,1,5346.2500,305.3000
++58,1,4791.1833,305.4000
++58,2,4351.3667,305.4000
++58,0,4961.5833,305.3833
++59,2,5039.5833,305.4167
++59,1,4846.8833,305.3333
++59,0,5390.8667,305.3667
+diff --git a/tools/mm/exec-profile/compare/node-only.c b/tools/mm/exec-profile/compare/node-only.c
+new file mode 100644
+index 0000000..3ae63a7
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/node-only.c
+@@ -0,0 +1,82 @@
++#define _GNU_SOURCE
++#include <sys/mount.h>
++#include <sys/io.h>
++#include <sys/wait.h>
++#include <sys/resource.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <time.h>
++#include <stdint.h>
++#include <errno.h>
++#include <signal.h>
++#define MODE "/sys/kernel/debug/exec_profile"
++#define AROUND "/sys/kernel/debug/fault_around_bytes"
++static void done(void){puts("FINISHED");if(!ioperm(0xf4,4,1))outl(0,0xf4);for(;;)pause();}
++static void check(int ok,const char *what){if(!ok){perror(what);done();}}
++static long now(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000000000L+ts.tv_nsec;}
++struct task {char *name;char *argv[6];};
++static struct task tasks[]={
++ {"bash",{"/bin/bash","-c",":"}},
++ {"compact",{"/bin/compact","-c",":"}},
++ {"python",{"/usr/bin/python3.13","-c","pass"}},
++ {"git",{"/bin/git","--version"}},
++ {"node",{"/bin/node","-e","0"}},
++ {"shellwork",{"/bin/bash","-c","for ((i=0;i<200;i++)); do v=${PATH##*:}; done"}},
++ {"imports",{"/usr/bin/python3.13","-c","import json, pathlib, re; assert json.loads('[1]')==[1]"}},
++ {"repo",{"/bin/git","rev-parse","--is-inside-work-tree"}},
++ {"jswork",{"/bin/node","-e","const fs=require('fs');if(!fs.statSync('/bin/node').isFile())process.exit(2);let a=0;for(let i=0;i<10000;i++)a+=i;if(a!==49995000)process.exit(3)"}},
++ {NULL,{NULL}}};
++static char *env[36]={"PATH=/usr/bin:/bin","HOME=/tmp","LANG=C.UTF-8","SHELL=/bin/bash","TERM=dumb","TZ=UTC","PYTHONDONTWRITEBYTECODE=1","GIT_CONFIG_NOSYSTEM=1"};
++static int nullfd;
++static void run(struct task *t,int mode,int round,int memory) {
++ int s;struct rusage ru;int rss=0,rx=0,anon=0;
++ long begin=now();pid_t pid=fork();check(pid>=0,"fork");
++ if(!pid){
++  env[30]=memory?"LD_PRELOAD=/stop.so":NULL;
++  dup2(nullfd,0);dup2(nullfd,1);
++  execve(t->argv[0],t->argv,env);perror(t->name);_exit(127);
++ }
++ check(wait4(pid,&s,WUNTRACED,&ru)==pid,"wait4");
++ long dt=now()-begin;
++ if(memory && WIFSTOPPED(s)){
++  char path[80],line[512],perm[8];int exec=0,v;
++  snprintf(path,sizeof path,"/proc/%d/smaps",pid);FILE *f=fopen(path,"r");check(f!=NULL,"smaps");
++  while(fgets(line,sizeof line,f)){
++   if(sscanf(line,"%*x-%*x %4s",perm)==1)exec=perm[2]=='x';
++   if(sscanf(line,"Rss: %d",&v)==1){rss+=v;if(exec)rx+=v;}
++   if(sscanf(line,"Anonymous: %d",&v)==1)anon+=v;
++  }
++  fclose(f);kill(pid,SIGCONT);check(waitpid(pid,&s,0)==pid,"resume");
++ }
++ if(s || (memory&&!rss)){printf("ERROR %s mode %d mem %d status %x\n",t->name,mode,memory,s);return;}
++ long u=ru.ru_utime.tv_sec*1000000L+ru.ru_utime.tv_usec;
++ long k=ru.ru_stime.tv_sec*1000000L+ru.ru_stime.tv_usec;
++ if(round>=0)printf("ROW,%s,%d,%d,%d,%ld,%ld,%ld,%ld,%ld,%d,%d,%d\n",t->name,mode,round,memory,u,k,dt/1000,ru.ru_minflt,ru.ru_majflt,rss,rx,anon);
++}
++int main(void){
++ setbuf(stdout,NULL);setbuf(stderr,NULL);
++ check(!mount("proc","/proc","proc",0,0),"proc");
++ check(!mount("sysfs","/sys","sysfs",0,0),"sysfs");
++ check(!mount("devtmpfs","/dev","devtmpfs",0,0),"dev");
++ check(!mount("debugfs","/sys/kernel/debug","debugfs",0,0),"debug");
++ nullfd=open("/dev/null",O_RDWR);check(nullfd>=0,"null");
++ chdir("/work");
++ char vars[22][60];for(int i=0;i<22;i++){sprintf(vars[i],"V%d=%040d",i,1);env[i+8]=vars[i];}
++ char opt[512]={0};FILE *f=fopen("/proc/cmdline","r");fgets(opt,sizeof opt,f);fclose(f);printf("BEGIN %s\n",opt);
++ for(int q=4;q<5;q++){
++  struct task *t=tasks+q;
++  if(strstr(opt,"basic") && (q==4||q==6||q==8))continue;
++  if(strstr(opt,"heavy") && q!=4 && q!=6 && q!=8)continue;
++  printf("TEST %s\n",t->name);
++  run(t,0,-1,0);
++  int rounds=16;
++  for(int i=0;i<rounds;i++){
++   run(t,0,i,0);
++  }
++ }
++ done();
++}
+diff --git a/tools/mm/exec-profile/compare/report.py b/tools/mm/exec-profile/compare/report.py
+new file mode 100644
+index 0000000..a16c54c
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/report.py
+@@ -0,0 +1,36 @@
++"""Summarize host batches and unprofiled guest smoke tests."""
++import csv
++from pathlib import Path
++from statistics import median
++
++rows = list(csv.reader(open("native.csv")))
++assert len(rows) == 180
++print("host,us,paired_change_pct,minor_faults")
++for arm,label in enumerate(["ordinary","inactive","active"]):
++    def series(a, col):
++        x={int(r[0]):float(r[col]) for r in rows if int(r[1])==a}
++        return [x[i] for i in range(60)]
++    cpu=series(arm,2)
++    change=median(100*(x/y-1) for x,y in zip(cpu,series(0,2)))
++    print(label,round(median(cpu),2),round(change,2),round(median(series(arm,3)),2),sep=",")
++print("kernel,app,us,change_pct,rss_kib")
++base={}
++for kernel in ["stock","generic","gated"]:
++    lines=Path(kernel+".apps").read_text().splitlines()
++    assert 'FINISHED' in lines and not any(x.startswith(('ERROR','FAIL','BUG:','WARNING:')) for x in lines)
++    for app in ["bash","compact","python","git","node"]:
++        data=[list(map(int,x.split(",")[2:])) for x in lines if x.startswith("ROW,"+app+",")]
++        assert len(data)==7
++        cpu=median(x[3]+x[4] for x in data if not x[2])
++        base.setdefault(app,cpu)
++        print(kernel,app,cpu,round(100*(cpu/base[app]-1),2),median(x[8] for x in data if x[2]),sep=",")
++print("kernel,node_only_us,change_pct,median_minor_faults")
++for kernel in ["stock","generic","gated"]:
++    lines=Path(kernel+".nonly").read_text().splitlines()
++    assert 'FINISHED' in lines and not any(x.startswith(('ERROR','FAIL','BUG:','WARNING:')) for x in lines)
++    data=[list(map(int,x.split(",")[2:])) for x in lines if x.startswith("ROW,node,")]
++    assert len(data)==16
++    cpu=median(x[3]+x[4] for x in data)
++    if kernel=="stock":
++        control=cpu
++    print(kernel,cpu,round(100*(cpu/control-1),2),median(x[6] for x in data),sep=",")
+diff --git a/tools/mm/exec-profile/compare/summarize.py b/tools/mm/exec-profile/compare/summarize.py
+new file mode 100644
+index 0000000..e8a8ad8
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/summarize.py
+@@ -0,0 +1,37 @@
++"""Compare pooled workload medians on one emulated machine."""
++import statistics as st
++import sys
++from collections import defaultdict
++from pathlib import Path
++
++def read(name):
++    result = defaultdict(list)
++    for place in (Path('.'), Path('cross')):
++        for n in range(1,4):
++            log = place / f'{name}-{n}.log'
++            lines = log.read_text().splitlines()
++            assert 'FINISHED' in lines and not any(line.startswith(('FAIL','ERROR','BUG:','WARNING:')) for line in lines)
++            seen = set()
++            for line in lines:
++                if not line.startswith('ROW,'):
++                    continue
++                _, case, *fields = line.split(',')
++                arm, r, mem, u, k, wall, minor, major, rss, rx, anon = map(int,fields)
++                if place.name == 'cross' and not case.startswith('ram-'):
++                    arm ^= 1
++                key = (case, arm, r, mem)
++                assert key not in seen and arm in (0,1) and mem in (0,1)
++                assert 0 <= r < (6 if mem else 16)
++                seen.add(key)
++                result[case,arm,mem].append(rss if mem else u+k)
++            assert len(seen) == 484, log
++    return {key:st.median(v) for key,v in result.items()}
++
++base = read('stock')
++print('kernel,workload,stock_inactive_us,inactive_us,inactive_pct,stock_active_us,active_us,active_pct,stock_active_rss,active_rss,rss_pct')
++def pair(a,b):
++    return a,b,round(100*(b/a-1),2)
++for name in sys.argv[1:]:
++    data=read(name)
++    for case in sorted({key[0] for key in base}):
++        print(name,case,*(v for arm,mem in [(0,0),(1,0),(1,1)] for v in pair(base[case,arm,mem],data[case,arm,mem])),sep=',')
+diff --git a/tools/mm/exec-profile/compare/unprofiled.c b/tools/mm/exec-profile/compare/unprofiled.c
+new file mode 100644
+index 0000000..d360803
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/unprofiled.c
+@@ -0,0 +1,83 @@
++#define _GNU_SOURCE
++#include <sys/mount.h>
++#include <sys/io.h>
++#include <sys/wait.h>
++#include <sys/resource.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <time.h>
++#include <stdint.h>
++#include <errno.h>
++#include <signal.h>
++#define MODE "/sys/kernel/debug/exec_profile"
++#define AROUND "/sys/kernel/debug/fault_around_bytes"
++static void done(void){puts("FINISHED");if(!ioperm(0xf4,4,1))outl(0,0xf4);for(;;)pause();}
++static void check(int ok,const char *what){if(!ok){perror(what);done();}}
++static long now(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000000000L+ts.tv_nsec;}
++struct task {char *name;char *argv[6];};
++static struct task tasks[]={
++ {"bash",{"/bin/bash","-c",":"}},
++ {"compact",{"/bin/compact","-c",":"}},
++ {"python",{"/usr/bin/python3.13","-c","pass"}},
++ {"git",{"/bin/git","--version"}},
++ {"node",{"/bin/node","-e","0"}},
++ {"shellwork",{"/bin/bash","-c","for ((i=0;i<200;i++)); do v=${PATH##*:}; done"}},
++ {"imports",{"/usr/bin/python3.13","-c","import json, pathlib, re; assert json.loads('[1]')==[1]"}},
++ {"repo",{"/bin/git","rev-parse","--is-inside-work-tree"}},
++ {"jswork",{"/bin/node","-e","const fs=require('fs');if(!fs.statSync('/bin/node').isFile())process.exit(2);let a=0;for(let i=0;i<10000;i++)a+=i;if(a!==49995000)process.exit(3)"}},
++ {NULL,{NULL}}};
++static char *env[36]={"PATH=/usr/bin:/bin","HOME=/tmp","LANG=C.UTF-8","SHELL=/bin/bash","TERM=dumb","TZ=UTC","PYTHONDONTWRITEBYTECODE=1","GIT_CONFIG_NOSYSTEM=1"};
++static int nullfd;
++static void run(struct task *t,int mode,int round,int memory) {
++ int s;struct rusage ru;int rss=0,rx=0,anon=0;
++ long begin=now();pid_t pid=fork();check(pid>=0,"fork");
++ if(!pid){
++  env[30]=memory?"LD_PRELOAD=/stop.so":NULL;
++  dup2(nullfd,0);dup2(nullfd,1);
++  execve(t->argv[0],t->argv,env);perror(t->name);_exit(127);
++ }
++ check(wait4(pid,&s,WUNTRACED,&ru)==pid,"wait4");
++ long dt=now()-begin;
++ if(memory && WIFSTOPPED(s)){
++  char path[80],line[512],perm[8];int exec=0,v;
++  snprintf(path,sizeof path,"/proc/%d/smaps",pid);FILE *f=fopen(path,"r");check(f!=NULL,"smaps");
++  while(fgets(line,sizeof line,f)){
++   if(sscanf(line,"%*x-%*x %4s",perm)==1)exec=perm[2]=='x';
++   if(sscanf(line,"Rss: %d",&v)==1){rss+=v;if(exec)rx+=v;}
++   if(sscanf(line,"Anonymous: %d",&v)==1)anon+=v;
++  }
++  fclose(f);kill(pid,SIGCONT);check(waitpid(pid,&s,0)==pid,"resume");
++ }
++ if(s || (memory&&!rss)){printf("ERROR %s mode %d mem %d status %x\n",t->name,mode,memory,s);return;}
++ long u=ru.ru_utime.tv_sec*1000000L+ru.ru_utime.tv_usec;
++ long k=ru.ru_stime.tv_sec*1000000L+ru.ru_stime.tv_usec;
++ if(round>=0)printf("ROW,%s,%d,%d,%d,%ld,%ld,%ld,%ld,%ld,%d,%d,%d\n",t->name,mode,round,memory,u,k,dt/1000,ru.ru_minflt,ru.ru_majflt,rss,rx,anon);
++}
++int main(void){
++ setbuf(stdout,NULL);setbuf(stderr,NULL);
++ check(!mount("proc","/proc","proc",0,0),"proc");
++ check(!mount("sysfs","/sys","sysfs",0,0),"sysfs");
++ check(!mount("devtmpfs","/dev","devtmpfs",0,0),"dev");
++ check(!mount("debugfs","/sys/kernel/debug","debugfs",0,0),"debug");
++ nullfd=open("/dev/null",O_RDWR);check(nullfd>=0,"null");
++ chdir("/work");
++ char vars[22][60];for(int i=0;i<22;i++){sprintf(vars[i],"V%d=%040d",i,1);env[i+8]=vars[i];}
++ char opt[512]={0};FILE *f=fopen("/proc/cmdline","r");fgets(opt,sizeof opt,f);fclose(f);printf("BEGIN %s\n",opt);
++ for(int q=0;q<5;q++){
++  struct task *t=tasks+q;
++  if(strstr(opt,"basic") && (q==4||q==6||q==8))continue;
++  if(strstr(opt,"heavy") && q!=4 && q!=6 && q!=8)continue;
++  printf("TEST %s\n",t->name);
++  run(t,0,-1,0);
++  int rounds=5;
++  for(int i=0;i<rounds;i++){
++   run(t,0,i,0);
++   if(i<2)run(t,0,i,1);
++  }
++ }
++ done();
++}
+diff --git a/tools/mm/exec-profile/compare/versus-stock.csv b/tools/mm/exec-profile/compare/versus-stock.csv
+new file mode 100644
+index 0000000..dcba90d
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/versus-stock.csv
+@@ -0,0 +1,23 @@
++kernel,workload,stock_inactive_us,inactive_us,inactive_pct,stock_active_us,active_us,active_pct,stock_active_rss,active_rss,rss_pct
++generic,ext2-evict,17038.0,17013.5,-0.14,17070.0,16951.0,-0.7,2852.0,2608.0,-8.56
++generic,ext2-function,7690.0,7666.5,-0.31,7699.0,7655.0,-0.57,2884.0,2730.0,-5.34
++generic,ext2-startup,7288.5,7248.0,-0.56,7286.0,7113.5,-2.37,2886.0,2586.0,-10.4
++generic,ext2-work,14141.0,14124.0,-0.12,14138.0,13985.5,-1.08,2878.0,2606.0,-9.45
++generic,ext4-evict,15343.5,15296.5,-0.31,15972.5,15877.0,-0.6,2860.0,2602.0,-9.02
++generic,ext4-function,7696.5,7669.0,-0.36,7722.0,7664.5,-0.74,2898.0,2724.0,-6.0
++generic,ext4-startup,7293.0,7248.5,-0.61,7306.5,7133.0,-2.37,2870.0,2608.0,-9.13
++generic,ext4-work,14167.0,14142.0,-0.18,14169.5,13983.0,-1.32,2888.0,2620.0,-9.28
++generic,ram-function,7684.0,7670.0,-0.18,7688.5,7652.0,-0.47,2882.0,2730.0,-5.27
++generic,ram-startup,7262.5,7271.0,0.12,7279.0,7116.0,-2.24,2860.0,2612.0,-8.67
++generic,ram-work,14150.0,14125.0,-0.18,14131.0,13974.5,-1.11,2880.0,2614.0,-9.24
++gated,ext2-evict,17038.0,17004.0,-0.2,17070.0,16810.5,-1.52,2852.0,2612.0,-8.42
++gated,ext2-function,7690.0,7612.5,-1.01,7699.0,7629.5,-0.9,2884.0,2736.0,-5.13
++gated,ext2-startup,7288.5,7220.0,-0.94,7286.0,7076.0,-2.88,2886.0,2606.0,-9.7
++gated,ext2-work,14141.0,14071.0,-0.5,14138.0,13962.0,-1.24,2878.0,2618.0,-9.03
++gated,ext4-evict,15343.5,15229.5,-0.74,15972.5,15659.0,-1.96,2860.0,2614.0,-8.6
++gated,ext4-function,7696.5,7624.0,-0.94,7722.0,7629.0,-1.2,2898.0,2728.0,-5.87
++gated,ext4-startup,7293.0,7208.0,-1.17,7306.5,7094.0,-2.91,2870.0,2610.0,-9.06
++gated,ext4-work,14167.0,14069.5,-0.69,14169.5,13965.0,-1.44,2888.0,2616.0,-9.42
++gated,ram-function,7684.0,7617.0,-0.87,7688.5,7623.0,-0.85,2882.0,2754.0,-4.44
++gated,ram-startup,7262.5,7219.0,-0.6,7279.0,7099.5,-2.47,2860.0,2608.0,-8.81
++gated,ram-work,14150.0,14070.0,-0.57,14131.0,13951.0,-1.27,2880.0,2620.0,-9.03

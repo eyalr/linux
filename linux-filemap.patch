@@ -1,0 +1,198 @@
+From a66297d0719002366e06b7cb65584b60afe8382b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:34:02 -0800
+Subject: [PATCH] mm: experiment with a first-page executable bitmap in
+ filemap_map_pages
+
+Linux v6.18 x86-64 research prototype, disabled by default. A cached ELF note narrows individual fault-around windows on eligible executable mappings. Leave filesystem ops, VMA layout and lifetime unchanged. Consult only resident metadata. A profile mismatch restores the default window for this fault.
+
+The private format, cost of repeating lookups, treatment of large folios and performance on dense or changing access patterns require further study. Do not use as a stable ABI.
+---
+ mm/Kconfig   |   9 ++++
+ mm/filemap.c | 114 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 117 insertions(+), 6 deletions(-)
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+index ca3f146..c775b89 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1382,3 +1382,12 @@ config FIND_NORMAL_PAGE
+ source "mm/damon/Kconfig"
+ 
+ endmenu
++
++config EXEC_PAGE_PROFILE
++	bool "Experimental executable page profiles"
++	depends on X86_64 && BINFMT_ELF && SHMEM
++	help
++	  Allow executable mappings to opt in to sparse fault-around using
++	  a bitmap following the ELF program header table on the first page.
++	  No extra disk reads are issued to obtain the bitmap. This is an
++	  experimental format. If unsure, say N.
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 024b71d..2016e37 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -11,6 +11,7 @@
+  * the NFS filesystem used to do this differently, for example)
+  */
+ #include <linux/export.h>
++#include <linux/elf.h>
+ #include <linux/compiler.h>
+ #include <linux/dax.h>
+ #include <linux/fs.h>
+@@ -3633,8 +3634,93 @@ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+ 	return false;
+ }
+ 
+-static struct folio *next_uptodate_folio(struct xa_state *xas,
+-		struct address_space *mapping, pgoff_t end_pgoff)
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++/* Private x86-64 convention. The profile immediately follows the PHDR table. */
++struct exec_page_note {
++	u32 namesz, descsz, type;
++	char name[8];
++	u32 shift, reserved, words;
++	unsigned long bits[];
++};
++
++static unsigned long exec_note_mask(const struct elf64_hdr *e,
++				    pgoff_t first, pgoff_t last)
++{
++	const struct elf64_phdr *ph;
++	const struct exec_page_note *note;
++	unsigned int count = READ_ONCE(e->e_phnum);
++	size_t off = sizeof(*e) + count * sizeof(*ph);
++	u32 words;
++
++	if (!count || off > PAGE_SIZE - sizeof(*note) ||
++	    memcmp(e->e_ident, ELFMAG, SELFMAG) ||
++	    e->e_ident[EI_CLASS] != ELFCLASS64 || e->e_ident[EI_DATA] != ELFDATA2LSB ||
++	    e->e_machine != EM_X86_64 || e->e_phoff != sizeof(*e) ||
++	    e->e_phentsize != sizeof(*ph))
++		return 0;
++
++	ph = (const void *)(e + 1);
++	note = (const void *)(ph + count);
++	words = READ_ONCE(note->words);
++	if (!words || words > (PAGE_SIZE - off - sizeof(*note)) / sizeof(long) ||
++	    note->namesz != 8 || note->descsz != 12 + words * sizeof(long) ||
++	    note->type != 1 || memcmp(note->name, "LNXFAPR", 8) ||
++	    note->shift != PAGE_SHIFT || note->reserved)
++		return 0;
++
++	/* Only search for a covering PT_NOTE after matching the profile.
++	 * GNU ld can group multiple adjacent notes into one segment.
++	 */
++	for (; count; count--, ph++)
++		if (ph->p_type == PT_NOTE && ph->p_offset == off &&
++		    ph->p_filesz >= struct_size(note, bits, words))
++			break;
++	if (!count)
++		return 0;
++
++	if (last >= words * BITS_PER_LONG)
++		return 0;
++	return bitmap_read(note->bits, first, last - first + 1);
++}
++
++static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
++					       pgoff_t *first, pgoff_t *last)
++{
++	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
++	unsigned long mask = 0;
++	struct folio *folio;
++
++	if (*last - *first >= BITS_PER_LONG ||
++	    vmf->pgoff < *first || vmf->pgoff > *last ||
++	    i_size_read(mapping->host) < PAGE_SIZE)
++		return 0;
++
++	/* Never read from disk or wait for the header. */
++	folio = filemap_get_folio(mapping, 0);
++	if (IS_ERR(folio))
++		return 0;
++	if (folio_trylock(folio)) {
++		if (folio->mapping == mapping && !folio->index &&
++		    folio_test_uptodate(folio) && !folio_contain_hwpoisoned_page(folio))
++			mask = exec_note_mask(folio_address(folio), *first, *last);
++		folio_unlock(folio);
++	}
++	folio_put(folio);
++
++	/* A mismatch falls back for the entire fault window. */
++	if (!(mask & BIT(vmf->pgoff - *first)))
++		return 0;
++
++	*last = *first + __fls(mask);
++	*first += __ffs(mask);
++	mask >>= __ffs(mask);
++	return mask & (mask + 1) ? mask : 0;
++}
++#endif
++
++static __always_inline struct folio *next_uptodate_folio(struct xa_state *xas,
++		struct address_space *mapping, pgoff_t end_pgoff,
++		unsigned long mask, pgoff_t first)
+ {
+ 	struct folio *folio = xas_next_entry(xas, end_pgoff);
+ 	unsigned long max_idx;
+@@ -3644,6 +3730,8 @@ static struct folio *next_uptodate_folio(struct xa_state *xas,
+ 			return NULL;
+ 		if (xas_retry(xas, folio))
+ 			continue;
++		if (mask && !(mask & BIT(xas->xa_index - first)))
++			continue;
+ 		if (xa_is_value(folio))
+ 			continue;
+ 		if (!folio_try_get(folio))
+@@ -3803,8 +3891,8 @@ out:
+ 	return ret;
+ }
+ 
+-vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+-			     pgoff_t start_pgoff, pgoff_t end_pgoff)
++static __always_inline vm_fault_t map_range(struct vm_fault *vmf,
++		pgoff_t start_pgoff, pgoff_t end_pgoff, unsigned long mask)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct file *file = vma->vm_file;
+@@ -3819,7 +3907,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 	unsigned short mmap_miss = 0, mmap_miss_saved;
+ 
+ 	rcu_read_lock();
+-	folio = next_uptodate_folio(&xas, mapping, end_pgoff);
++	folio = next_uptodate_folio(&xas, mapping, end_pgoff, mask, start_pgoff);
+ 	if (!folio)
+ 		goto out;
+ 
+@@ -3866,7 +3954,8 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 					nr_pages, &rss, &mmap_miss, file_end);
+ 
+ 		folio_unlock(folio);
+-	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff)) != NULL);
++	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff,
++					     mask, start_pgoff)) != NULL);
+ 	add_mm_counter(vma->vm_mm, folio_type, rss);
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 	trace_mm_filemap_map_pages(mapping, start_pgoff, end_pgoff);
+@@ -3881,6 +3970,19 @@ out:
+ 
+ 	return ret;
+ }
++
++vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
++{
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if ((vmf->vma->vm_flags & (VM_EXEC | VM_SHARED | VM_WRITE | VM_SEQ_READ)) == VM_EXEC) {
++		unsigned long mask = exec_profile_mask(vmf, &first, &last);
++
++		if (mask)
++			return map_range(vmf, first, last, mask);
++	}
++#endif
++	return map_range(vmf, first, last, 0);
++}
+ EXPORT_SYMBOL(filemap_map_pages);
+ 
+ vm_fault_t filemap_page_mkwrite(struct vm_fault *vmf)
