@@ -1,0 +1,855 @@
+From 051d21e0b6466772b5b099a43154b5b16e1cd9e0 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:21:44 -0800
+Subject: [PATCH 1/3] tools/mm: benchmark first-page profiles with Bash on
+ virtio ext2 and ext4
+
+---
+ tools/mm/exec-profile/disk/README.md  |  56 +++++++++++++
+ tools/mm/exec-profile/disk/analyze.py |  36 +++++++++
+ tools/mm/exec-profile/disk/collect.h  |  25 ++++++
+ tools/mm/exec-profile/disk/defconfig  |  82 +++++++++++++++++++
+ tools/mm/exec-profile/disk/init.c     | 106 +++++++++++++++++++++++++
+ tools/mm/exec-profile/disk/probe.c    | 109 ++++++++++++++++++++++++++
+ tools/mm/exec-profile/disk/relink.py  |  29 +++++++
+ tools/mm/exec-profile/disk/run.sh     |  66 ++++++++++++++++
+ tools/mm/exec-profile/disk/stop.c     |   3 +
+ tools/mm/exec-profile/disk/swap.py    |  23 ++++++
+ 10 files changed, 535 insertions(+)
+ create mode 100644 tools/mm/exec-profile/disk/README.md
+ create mode 100644 tools/mm/exec-profile/disk/analyze.py
+ create mode 100644 tools/mm/exec-profile/disk/collect.h
+ create mode 100644 tools/mm/exec-profile/disk/defconfig
+ create mode 100644 tools/mm/exec-profile/disk/init.c
+ create mode 100644 tools/mm/exec-profile/disk/probe.c
+ create mode 100644 tools/mm/exec-profile/disk/relink.py
+ create mode 100644 tools/mm/exec-profile/disk/run.sh
+ create mode 100644 tools/mm/exec-profile/disk/stop.c
+ create mode 100644 tools/mm/exec-profile/disk/swap.py
+
+diff --git a/tools/mm/exec-profile/disk/README.md b/tools/mm/exec-profile/disk/README.md
+new file mode 100644
+index 0000000..34fd24e
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/README.md
+@@ -0,0 +1,56 @@
++# ELF fault-around disk experiment
++
++Use disposable x86-64 guests. The test uses an unmodified Bash 5.3 patch 20
++build, GCC 14.2 and ld.bfd 2.44 on Debian 13. Only Bash receives a profile.
++Keep the working paths free of spaces. Use trusted build logs only.
++
++Build Linux v6.18 after applying the first-page and linker patches. To add
++the built-in ext4 pilot, also apply its patch before building. From the
++kernel source root, in a clean tree, run
++
++    export KERNEL=$PWD KIT=$PWD/tools/mm/exec-profile
++    cp "$KIT/disk/defconfig" .config
++    make olddefconfig
++    make -j8 bzImage
++
++In a fresh Bash 5.3.20 source tree, run
++
++    export BASH_TREE=$PWD LOG=$PWD/link.log
++    ./configure --without-bash-malloc CFLAGS='-O2 -g'
++    make -j4 bash >"$LOG" 2>&1
++
++Install QEMU x86 system emulation, SeaBIOS, e2fsprogs and static glibc
++development files. Add the directory containing mke2fs and debugfs to PATH.
++Use a new directory per experiment. The script generates disposable images
++and an initramfs. It never mounts a disk on the host.
++
++    work=$(mktemp -d)
++    cp "$KIT"/disk/* "$work/"
++    cd "$work"
++    PROFILE=union CROSS=1 bash run.sh
++    python3 analyze.py run*.log cross/run*.log
++
++Set PROFILE=single for colon-only training. CROSS=1 repeats the experiment
++after flipping one byte in each disk file at its original block offset.
++Keep those logs directly under cross/ so analysis reverses the disk arms.
++The initramfs is unchanged. The original single-workload runs omitted the
++function test and used 352 rows per boot. This driver includes it for both
++training choices and emits 484. Set KIMAGE to override the kernel path.
++
++The placeholder and final executable LOAD bytes must match. The control
++differs from the final linked program only in one byte of the note owner.
++This isolates kernel recognition. It does not measure layout cost versus
++an ordinary link or overhead versus a stock kernel.
++
++Training observes executable pages present at the exit of a stopped child
++with fault-around disabled. Each benchmark alternates control and profiled
++order across 16 rounds. CPU uses child wait4 user plus system time under
++QEMU instruction counting. RSS is the sum of smaps RSS from six extra
++LD_PRELOAD stop-at-exit runs per arm. The evict test requests DONTNEED for
++the executable and checks its first page with mincore before each exec.
++Libraries stay warm and the host can cache the disk images. The test makes
++no claim about physical storage latency, peak RSS or system memory freed.
++
++probe.c is a separate synthetic guest init. Build statically and boot as
++/init with /proc and /dev/console in the initramfs and QEMU isa-debug-exit
++at port 0xf4. Expect 448 PROBE rows, two SPLIT rows, LIFETIME 64 and FINISHED.
+diff --git a/tools/mm/exec-profile/disk/analyze.py b/tools/mm/exec-profile/disk/analyze.py
+new file mode 100644
+index 0000000..f1cb2ab
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/analyze.py
+@@ -0,0 +1,36 @@
++"""Summarize matched guest CPU, minor faults and resident memory."""
++import collections
++import statistics as st
++import sys
++from pathlib import Path
++
++rows = collections.defaultdict(dict)
++for boot, path in enumerate(sys.argv[1:]):
++    lines = open(path).read().splitlines()
++    assert 'FINISHED' in lines and not any(line.startswith(('FAIL','ERROR')) for line in lines)
++    count = 0
++    for line in lines:
++        if not line.startswith('ROW,'):
++            continue
++        _, name, *vals = line.split(',')
++        arm, run, mem, u, k, wall, minor, major, rss, rx, anon = map(int, vals)
++        if Path(path).parent.name == "cross" and not name.startswith("ram-"):
++            arm ^= 1
++        key = (name, boot, mem, run)
++        assert arm not in rows[key] and arm in (0,1)
++        rows[key][arm] = (u+k, wall, minor, rss, rx, anon, major)
++        count += 1
++    assert count in (352, 484), (path, count)
++assert rows and all(len(pair) == 2 for pair in rows.values())
++print('workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major')
++for name in sorted({key[0] for key in rows}):
++    def values(metric, arm, b=None):
++        return [pair[arm][metric] for (n,boot,mem,r),pair in rows.items()
++                if n==name and mem==(3<=metric<=5) and (b is None or b==boot)]
++    def delta(b=None):
++        return st.median(100*(y/x-1) for x,y in zip(values(0,0,b),values(0,1,b)))
++    def med(m):
++        return [st.median(values(m,a)) for a in range(2)]
++    boots = [delta(i) for i in range(len(sys.argv)-1)]
++    print(name,*med(0),round(delta(),2),round(min(boots),2),round(max(boots),2),
++          *med(2),*med(3),*med(4),*med(6),sep=',')
+diff --git a/tools/mm/exec-profile/disk/collect.h b/tools/mm/exec-profile/disk/collect.h
+new file mode 100644
+index 0000000..4a3e8e2
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/collect.h
+@@ -0,0 +1,25 @@
++#include <sys/stat.h>
++static void snapshot(int pid,const char *task){
++ char path[64],line[1024],perm[8],name[512];
++ snprintf(path,sizeof path,"/proc/%d/maps",pid);
++ FILE *maps=fopen(path,"r");check(maps!=NULL,"maps");
++ snprintf(path,sizeof path,"/proc/%d/pagemap",pid);
++ int fd=open(path,O_RDONLY);check(fd>=0,"pagemap");
++ while(fgets(line,sizeof line,maps)){
++  unsigned long lo,hi,off;
++  if(sscanf(line,"%lx-%lx %7s %lx %*s %*s %511s",&lo,&hi,perm,&off,name)!=5||
++     perm[2]!='x'||name[0]!='/'||!strcmp(name,"/stop.so"))continue;
++  struct stat sb;check(!stat(name,&sb),"stat");
++  uint64_t buf[512];
++  for(unsigned long page=lo;page<hi;page+=sizeof(buf)/8*4096){
++   size_t n=(hi-page)/4096;if(n>512)n=512;
++   check(pread(fd,buf,n*8,page/4096*8)==n*8,"present");
++   for(size_t i=0;i<n;i+=64){
++    unsigned long mask=0;
++    for(size_t j=0;j<64 && i+j<n;j++)mask|=(buf[i+j]>>63)<<j;
++    if(mask)printf("HOT,%s,%s,%ld,%lu,%lx\n",task,name,(long)sb.st_size,(off+page-lo)/4096+i,mask);
++   }
++  }
++ }
++ close(fd);fclose(maps);
++}
+diff --git a/tools/mm/exec-profile/disk/defconfig b/tools/mm/exec-profile/disk/defconfig
+new file mode 100644
+index 0000000..4ea0203
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/defconfig
+@@ -0,0 +1,82 @@
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_SYSVIPC=y
++# CONFIG_CROSS_MEMORY_ATTACH is not set
++CONFIG_HIGH_RES_TIMERS=y
++# CONFIG_PREEMPT_DYNAMIC is not set
++CONFIG_BLK_DEV_INITRD=y
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
++CONFIG_EXPERT=y
++# CONFIG_SGETMASK_SYSCALL is not set
++# CONFIG_FHANDLE is not set
++# CONFIG_PCSPKR_PLATFORM is not set
++# CONFIG_AIO is not set
++# CONFIG_IO_URING is not set
++# CONFIG_CACHESTAT_SYSCALL is not set
++# CONFIG_X86_EXTENDED_PLATFORM is not set
++# CONFIG_SCHED_OMIT_FRAME_POINTER is not set
++# CONFIG_DMI is not set
++# CONFIG_X86_MCE is not set
++# CONFIG_PERF_EVENTS_AMD_UNCORE is not set
++# CONFIG_X86_VSYSCALL_EMULATION is not set
++# CONFIG_MTRR is not set
++# CONFIG_X86_UMIP is not set
++# CONFIG_X86_KERNEL_IBT is not set
++# CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS is not set
++# CONFIG_RELOCATABLE is not set
++# CONFIG_MODIFY_LDT_SYSCALL is not set
++# CONFIG_X86_BUS_LOCK_DETECT is not set
++# CONFIG_CPU_MITIGATIONS is not set
++# CONFIG_SUSPEND is not set
++# CONFIG_ACPI is not set
++# CONFIG_ISA_DMA_API is not set
++# CONFIG_VIRTUALIZATION is not set
++# CONFIG_SECCOMP is not set
++# CONFIG_STACKPROTECTOR is not set
++# CONFIG_VMAP_STACK is not set
++# CONFIG_RANDOMIZE_KSTACK_OFFSET is not set
++# CONFIG_COREDUMP is not set
++CONFIG_SLUB_TINY=y
++# CONFIG_COMPAT_BRK is not set
++# CONFIG_COMPACTION is not set
++# CONFIG_ZONE_DMA is not set
++# CONFIG_SECRETMEM is not set
++CONFIG_EXEC_PAGE_PROFILE=y
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_PCI=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_STANDALONE is not set
++# CONFIG_PREVENT_FIRMWARE_BUILD is not set
++# CONFIG_FW_LOADER is not set
++# CONFIG_ALLOW_DEV_COREDUMP is not set
++# CONFIG_FIRMWARE_MEMMAP is not set
++CONFIG_VIRTIO_BLK=y
++CONFIG_SERIAL_8250=y
++CONFIG_SERIAL_8250_CONSOLE=y
++# CONFIG_HW_RANDOM is not set
++# CONFIG_DEVMEM is not set
++# CONFIG_DEVPORT is not set
++# CONFIG_HWMON is not set
++# CONFIG_USB_SUPPORT is not set
++CONFIG_VIRTIO_PCI=y
++# CONFIG_VHOST_MENU is not set
++# CONFIG_SURFACE_PLATFORMS is not set
++# CONFIG_X86_PLATFORM_DEVICES is not set
++# CONFIG_IOMMU_SUPPORT is not set
++CONFIG_EXT2_FS=y
++CONFIG_EXT4_FS=y
++# CONFIG_DNOTIFY is not set
++CONFIG_TMPFS=y
++# CONFIG_MISC_FILESYSTEMS is not set
++# CONFIG_CRC_OPTIMIZATIONS is not set
++# CONFIG_SYMBOLIC_ERRNAME is not set
++# CONFIG_DEBUG_MISC is not set
++# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
++CONFIG_DEBUG_FS=y
++# CONFIG_FTRACE is not set
++# CONFIG_X86_VERBOSE_BOOTUP is not set
++# CONFIG_EARLY_PRINTK is not set
++# CONFIG_X86_DEBUG_FPU is not set
++CONFIG_UNWINDER_FRAME_POINTER=y
++# CONFIG_RUNTIME_TESTING_MENU is not set
+diff --git a/tools/mm/exec-profile/disk/init.c b/tools/mm/exec-profile/disk/init.c
+new file mode 100644
+index 0000000..a4c5d10
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/init.c
+@@ -0,0 +1,106 @@
++#define _GNU_SOURCE
++#include <sys/mount.h>
++#include <sys/io.h>
++#include <sys/wait.h>
++#include <sys/resource.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <time.h>
++#include <stdint.h>
++#include <errno.h>
++#include <signal.h>
++#define AROUND "/sys/kernel/debug/fault_around_bytes"
++static void done(void){puts("FINISHED");if(!ioperm(0xf4,4,1))outl(0,0xf4);for(;;)pause();}
++static void check(int ok,const char *what){if(!ok){printf("FAIL %s ",what);perror(what);done();}}
++static void set(const char *p,int v){
++ char buf[64];int n=snprintf(buf,sizeof buf,"%d\n",v);
++ int f=open(p,O_WRONLY);check(f>=0,p);check(write(f,buf,n)==n,p);close(f);
++}
++static long now(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000000000L+ts.tv_nsec;}
++struct task {char *name;char *argv[6];};
++static char *env[36]={"PATH=/usr/bin:/bin","HOME=/tmp","LANG=C.UTF-8","SHELL=/bin/bash","TERM=dumb","TZ=UTC","PYTHONDONTWRITEBYTECODE=1","GIT_CONFIG_NOSYSTEM=1"};
++#include "collect.h"
++static int nullfd;
++static void run(struct task *t,int mode,int round,int memory) {
++ int s;struct rusage ru;int rss=0,rx=0,anon=0;
++ long begin=now();pid_t pid=fork();check(pid>=0,"fork");
++ if(!pid){
++  env[30]=memory?"LD_PRELOAD=/stop.so":NULL;
++  dup2(nullfd,0);dup2(nullfd,1);
++  execve(t->argv[0],t->argv,env);perror(t->name);_exit(127);
++ }
++ check(wait4(pid,&s,WUNTRACED,&ru)==pid,"wait4");
++ long dt=now()-begin;
++ if(memory && WIFSTOPPED(s)){
++  if (mode == 2) snapshot(pid,t->name);
++  char path[80],line[512],perm[8];int exec=0,v;
++  snprintf(path,sizeof path,"/proc/%d/smaps",pid);FILE *f=fopen(path,"r");check(f!=NULL,"smaps");
++  while(fgets(line,sizeof line,f)){
++   if(sscanf(line,"%*x-%*x %4s",perm)==1)exec=perm[2]=='x';
++   if(sscanf(line,"Rss: %d",&v)==1){rss+=v;if(exec)rx+=v;}
++   if(sscanf(line,"Anonymous: %d",&v)==1)anon+=v;
++  }
++  fclose(f);kill(pid,SIGCONT);check(waitpid(pid,&s,0)==pid,"resume");
++ }
++ if(s || (memory&&!rss)){printf("ERROR %s mode %d mem %d status %x\n",t->name,mode,memory,s);return;}
++ long u=ru.ru_utime.tv_sec*1000000L+ru.ru_utime.tv_usec;
++ long k=ru.ru_stime.tv_sec*1000000L+ru.ru_stime.tv_usec;
++ if(round>=0)printf("ROW,%s,%d,%d,%d,%ld,%ld,%ld,%ld,%ld,%d,%d,%d\n",t->name,mode,round,memory,u,k,dt/1000,ru.ru_minflt,ru.ru_majflt,rss,rx,anon);
++}
++static void evict(const char *path){
++ int fd=open(path,O_RDONLY);
++ check(fd>=0,"open");
++ check(!posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED),"evict");
++ unsigned char vec[1];
++ void *addr=mmap(NULL,4096,PROT_READ,MAP_PRIVATE,fd,0);
++ check(addr!=MAP_FAILED && !mincore(addr,4096,vec) && !(vec[0]&1),"cold header");
++ munmap(addr,4096);
++ close(fd);
++}
++int main(void){
++ setbuf(stdout,NULL);setbuf(stderr,NULL);
++ check(!mount("proc","/proc","proc",0,0),"proc");
++ check(!mount("sysfs","/sys","sysfs",0,0),"sysfs");
++ check(!mount("devtmpfs","/dev","devtmpfs",0,0),"dev");
++ check(!mount("debugfs","/sys/kernel/debug","debugfs",0,0),"debug");
++ nullfd=open("/dev/null",O_RDWR);check(nullfd>=0,"null");
++ chdir("/work");
++ char vars[22][60];for(int i=0;i<22;i++){sprintf(vars[i],"V%d=%040d",i,1);env[i+8]=vars[i];}
++ char opt[512]={0};FILE *f=fopen("/proc/cmdline","r");fgets(opt,sizeof opt,f);fclose(f);printf("BEGIN %s\n",opt);
++ if(strstr(opt, "training")){
++  set(AROUND,4096);
++  struct task train={"train",{"/ram/train","-c",":"}};
++  run(&train,2,0,1);
++  if(!strstr(opt,"single")){
++   train.argv[2]="for ((i=0;i<75;i++));do v=${PATH##*:};done; test \"$v\" = /bin";
++   run(&train,2,0,1);
++  }
++  done();
++ }
++ check(!mount("/dev/vda","/ext2","ext2",MS_RDONLY,0),"ext2");
++ check(!mount("/dev/vdb","/ext4","ext4",MS_RDONLY,0),"ext4");
++ char *roots[]={"/ram","/ext2","/ext4"};
++ char *cases[]={"startup","work","evict","function"};
++ for(int fs=0;fs<3;fs++) for(int w=0;w<4;w++){
++  if(w==2 && !fs) continue;
++  char name[80],file[80];
++  snprintf(name,sizeof name,"%s-%s",roots[fs]+1,cases[w]);
++  struct task task={name,{file,"-c",w==1?"for ((i=0;i<75;i++));do v=${PATH##*:};done; test \"$v\" = /bin":":"}};
++  if(w==3)task.argv[2]="f(){ local x=abc; [[ ${x^^} == ABC ]]; }; f";
++  for(int r=-1;r<16;r++) for(int j=0;j<2;j++){
++   int m=j^(r&1);
++   snprintf(file,sizeof file,"%s/%s",roots[fs],m?"noted":"plain");
++   if(w==2)evict(file);
++   run(&task,m,r,0);
++   if(r>=0 && r<6){
++    if(w==2)evict(file);
++    run(&task,m,r,1);
++   }
++  }
++ }
++ done();
++}
+diff --git a/tools/mm/exec-profile/disk/probe.c b/tools/mm/exec-profile/disk/probe.c
+new file mode 100644
+index 0000000..924ec23
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/probe.c
+@@ -0,0 +1,109 @@
++#define _GNU_SOURCE
++#include <sys/mount.h>
++#include <sys/io.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <sys/resource.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <elf.h>
++#include <stdlib.h>
++#include <string.h>
++#define P 4096
++#define N 1024
++#define SIZE (N*P)
++#define check(x) do { if(!(x)){printf("FAIL %d\n",__LINE__);outl(0,0xf4);_exit(2);} } while(0)
++static int f,pm;
++struct note {uint32_t ns,ds,type;char name[8];uint32_t shift,zero,words;uint64_t bits[493];};
++static struct note good={8,140,1,"LNXFAPR",12,0,16,{0}};
++static void install(int kind){
++ struct note t=good;struct {Elf64_Ehdr h;Elf64_Phdr ph;struct note desc;} image={0};
++ Elf64_Ehdr *h=&image.h;
++ Elf64_Phdr *ph=&image.ph;
++ memcpy(h->e_ident,"\177ELF\2\1\1",7);
++ h->e_type=ET_DYN;h->e_machine=EM_X86_64;h->e_phnum=1;h->e_phoff=64;h->e_phentsize=56;h->e_ehsize=64;
++ ph->p_type=PT_NOTE;ph->p_offset=120;ph->p_filesz=160;
++ switch(kind){
++ case 1:t.name[0]='X';break;
++ case 2:t.words=0;break;
++ case 3:t.words=494;break;
++ case 4:t.words=UINT32_MAX;break;
++ case 5:t.shift=13;break;
++ case 6:t.type=0;break;
++ case 7:t.ns=UINT32_MAX;break;
++ case 8:t.ds--;break;
++ case 9:t.zero=1;break;
++ case 10:ph->p_filesz--;break;
++ case 11:memset(t.bits,0,sizeof t.bits);break;
++ case 12:t.words=493;t.ds=12+493*8;ph->p_filesz=32+493*8;break;
++ case 13:memset(t.bits,255,16*sizeof(t.bits[0]));break;
++ case 14:h->e_ident[0]=0;break;
++ case 15:h->e_phnum=65535;break;
++ case 16:h->e_phentsize=0;break;
++ case 17:h->e_phoff=UINT64_MAX;break;
++ case 18:ph->p_offset=UINT64_MAX;break;
++ case 19:ph->p_type=PT_LOAD;break;
++ case 20:h->e_machine=0;break;
++ case 21:h->e_phnum=0;break;
++ case 22:h->e_ident[5]=2;break;
++ }
++ image.desc=t;check(sizeof(image)==4096);check(pwrite(f,&image,sizeof image,0)==sizeof image);
++}
++static void trial(int kind,int mode,int phase){
++ unsigned char *b=mmap(NULL,SIZE+16*P,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
++ check(b!=MAP_FAILED);
++ unsigned char *p=b+((phase-((uintptr_t)b>>12))&15)*P;
++ int prot=PROT_READ|(mode==1?0:PROT_EXEC);
++ check(mmap(p,SIZE,prot,MAP_FIXED|(mode==2?MAP_SHARED:MAP_PRIVATE),f,0)==p);
++ if(mode==3)check(madvise(p,SIZE,MADV_SEQUENTIAL)==0);
++ struct rusage a,z;getrusage(RUSAGE_SELF,&a);
++ unsigned sum=0;
++ for(int i=0;i<N;i+=mode==4?1:32){
++  sum+=p[i*P+4095];
++  if(mode!=4)sum+=p[(i+(mode==5?15:8))*P+4095];
++ }
++ getrusage(RUSAGE_SELF,&z);
++ static uint64_t v[N];
++ check(pread(pm,v,sizeof v,(uintptr_t)p/P*8)==sizeof v);
++ int present=0;for(int j=0;j<N;j++)present+=v[j]>>63;
++ check(sum==90*(mode==4?N-1:63));
++ printf("PROBE,%d,%d,%d,%ld,%d,%d\n",kind,mode,phase,z.ru_minflt-a.ru_minflt,present,sum);
++ check(!munmap(b,SIZE+16*P));
++}
++int main(void){
++ setbuf(stdout,NULL);ioperm(0xf4,4,1);
++ check(!mount("proc","/proc","proc",0,0));
++ f=memfd_create("fixture",0);pm=open("/proc/self/pagemap",O_RDONLY);check(f>=0&&pm>=0);
++ for(int i=0;i<N;i++){
++  check(pwrite(f,"Z",1,i*P+4095)==1);
++  if(i%32==0||i%32==8)good.bits[i/64]|=1UL<<(i%64);
++ }
++ for(int k=0;k<=22;k++){
++  install(k);
++  for(int mode=0;mode<(k==0?6:1);mode++)
++   for(int phase=0;phase<16;phase++)trial(k,mode,phase);
++ }
++ for(int i=0;i<64;i++){
++  install(0);
++  unsigned char *p=mmap(NULL,SIZE,PROT_READ|PROT_EXEC,MAP_PRIVATE,f,0);check(p!=MAP_FAILED);
++  install(14);check(ftruncate(f,SIZE-P)==0);check(ftruncate(f,SIZE)==0);
++  check(mprotect(p+P*32,8*P,PROT_READ)==0);
++  check(mprotect(p+P*32,8*P,PROT_READ|PROT_EXEC)==0);
++  p=mremap(p,SIZE,SIZE-P,MREMAP_MAYMOVE);check(p!=MAP_FAILED);
++  pid_t pid=fork();check(pid>=0);
++  if(!pid)_exit(p[(N-2)*P+4095]==90&&p[0]==0?0:1);
++  int status;check(waitpid(pid,&status,0)==pid&&!status);
++  check(p[32*P+4095]==90&&p[64*P+4095]==90);check(!munmap(p,SIZE-P));
++ }
++ for(int i=0;i<2;i++){
++  install(i?0:14);
++  unsigned char *p=mmap(NULL,SIZE,PROT_READ|PROT_EXEC,MAP_PRIVATE,f,0);check(p!=MAP_FAILED);
++  check(!mprotect(p+P*32,8*P,PROT_READ));check(!mprotect(p+P*32,8*P,PROT_READ|PROT_EXEC));
++  FILE *fp=fopen("/proc/self/maps","r");check(fp!=NULL);char line[512];int parts=0;
++  while(fgets(line,sizeof line,fp))if(strstr(line,"fixture"))parts++;
++  fclose(fp);printf("SPLIT %d %d\n",i,parts);check(!munmap(p,SIZE));
++ }
++ puts("LIFETIME 64");puts("FINISHED");outl(0,0xf4);for(;;)pause();
++}
+diff --git a/tools/mm/exec-profile/disk/relink.py b/tools/mm/exec-profile/disk/relink.py
+new file mode 100644
+index 0000000..ddd4198
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/relink.py
+@@ -0,0 +1,29 @@
++"""Replay a trusted Bash build's link command with the reserved profile."""
++import os, shlex, subprocess as sp, sys
++from pathlib import Path
++here = Path(__file__).resolve().parent
++kit = Path(os.environ['KIT']).resolve()
++sys.path.insert(0, str(kit))
++from link import executable, H, P
++tree = Path(os.environ['BASH_TREE']).resolve()
++cmd = shlex.split(next(line for line in reversed(Path(os.environ['LOG']).read_text().splitlines()) if ' -o bash ' in line))
++out = sys.argv[1]
++assert out in ('train', 'noted')
++opts = [] if out == 'train' else ['--train','train','train.log','/ram/train']
++sp.run(['python3',kit/'link.py','pie','8','fa',*opts], check=True)
++cmd[cmd.index('-o')+1] = str(here/out)
++sp.run(cmd+['-pie',str(here/'fa.s'),'-Wl,-T,'+str(here/'fa.ld')],cwd=tree,check=True)
++buf = bytearray(Path(out).read_bytes())
++h = H.unpack_from(buf)
++pos = H.size + P.size*h[10]
++assert buf[pos+12:pos+20] == b'LNXFAPR\0'
++assert pos + 96 <= 4096 and any(p[0]==4 and p[2]==pos and p[5]>=96 for p in
++                               (P.unpack_from(buf, H.size+i*P.size) for i in range(h[10])))
++if out == 'noted':
++    assert executable(buf)==executable(Path('train').read_bytes())
++    assert any(buf[pos+32:pos+96])
++    buf[pos+12]=ord('X')
++    Path('plain').write_bytes(buf)
++    Path('plain').chmod(0o755)
++for exe in ([out] if out=='train' else ['plain','noted']):
++    sp.run(['./'+exe,'-c','test "${BASH_VERSINFO[2]}" = 20'],check=True)
+diff --git a/tools/mm/exec-profile/disk/run.sh b/tools/mm/exec-profile/disk/run.sh
+new file mode 100644
+index 0000000..b73cf63
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/run.sh
+@@ -0,0 +1,66 @@
++#!/bin/bash
++# Execute from this directory. KERNEL is the built kernel source directory.
++set -euo pipefail
++export PYTHONDONTWRITEBYTECODE=1
++: "${KERNEL:?}" "${KIT:?}" "${BASH_TREE:?}" "${LOG:?}"
++gcc -O2 -static init.c -o init
++gcc -O2 -shared -fPIC stop.c -o stop.so
++boot(){
++ local log=$1 result=0
++ shift
++ timeout 600 qemu-system-x86_64 -machine pc,accel=tcg -cpu max -smp 1 -m 512 \
++ -icount shift=2,sleep=off -nodefaults -no-reboot -nographic -serial stdio -monitor none \
++ -L "${QEMUDIR:-/usr/share/qemu}" -bios "${BIOS:-/usr/share/seabios/bios-256k.bin}" \
++ -device isa-debug-exit,iobase=0xf4,iosize=4 -kernel "${KIMAGE:-$KERNEL/arch/x86/boot/bzImage}" \
++ -initrd init.cpio -append "console=ttyS0 nokaslr panic=-1 tsc_early_khz=1000000 tsc=reliable random.trust_cpu=on $log" "$@" >"$log.log" 2>&1 || result=$?
++ test "$result" = 1
++ grep -q '^FINISHED' "$log.log"
++ if grep -E 'Kernel panic|^FAIL|^ERROR|BUG:|WARNING:' "$log.log"; then return 1; fi
++}
++manifest(){
++ {
++ for dir in dev proc sys tmp work ram ext2 ext4 etc; do echo "dir /$dir 0755 0 0"; done
++ echo 'nod /dev/console 0600 0 0 c 5 1'
++ echo "file /init $PWD/init 0755 0 0"
++ echo "file /stop.so $PWD/stop.so 0755 0 0"
++ echo "file /etc/passwd $PWD/passwd 0644 0 0"
++ for exe in "$@";do echo "file /ram/$exe $PWD/$exe 0755 0 0";done
++ ldd ./train | awk '/=> \//{print $3} /^[[:space:]]*\//{print $1}' | while read -r file; do
++   dir=$(dirname "$file")
++   while test "$dir" != /; do echo "dir $dir 0755 0 0"; dir=$(dirname "$dir");done
++   echo "file $file $(realpath "$file") 0755 0 0"
++ done | sort -u
++ } >manifest
++ "$KERNEL/usr/gen_init_cpio" -o init.cpio manifest
++}
++echo 'root:x:0:0:root:/tmp:/bin/bash' >passwd
++if test -e train.log || test -e ext2.img || test -e ext4.img; then
++ echo "Use a fresh working directory" >&2
++ exit 1
++fi
++case ${PROFILE:-union} in
++ single) label=training-single ;;
++ union) label=training ;;
++ *) exit 2 ;;
++esac
++python3 relink.py train
++manifest train
++boot "$label"
++cp "$label.log" train.log
++python3 relink.py noted
++manifest plain noted
++mkdir -p files
++cp plain noted files/
++for fs in ext2 ext4; do
++ truncate -s 32M "$fs.img"
++ mke2fs -q -F -t "$fs" -b 4096 -d files "$fs.img"
++done
++if test "${CROSS:-0}" = 1; then python3 swap.py; fi
++runs(){
++for i in 1 2 3;do
++ boot "run$i" -drive file=ext2.img,format=raw,if=virtio,readonly=on -drive file=ext4.img,format=raw,if=virtio,readonly=on
++ test "$(grep -c ^ROW run$i.log)" = 484
++done
++}
++runs
++if test "${CROSS:-0}" = 1; then (cd cross; runs); fi
+diff --git a/tools/mm/exec-profile/disk/stop.c b/tools/mm/exec-profile/disk/stop.c
+new file mode 100644
+index 0000000..f674b4b
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/stop.c
+@@ -0,0 +1,3 @@
++#include <signal.h>
++#include <unistd.h>
++__attribute__((destructor)) static void pause_at_exit(void){kill(getpid(),SIGSTOP);}
+diff --git a/tools/mm/exec-profile/disk/swap.py b/tools/mm/exec-profile/disk/swap.py
+new file mode 100644
+index 0000000..02a6eb0
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/swap.py
+@@ -0,0 +1,23 @@
++"""Invert the on-disk profile arms, preserving the placement of both files."""
++import shutil
++import subprocess
++from pathlib import Path
++
++dest = Path('cross')
++dest.mkdir()
++a, b = [Path(f).read_bytes() for f in ('plain', 'noted')]
++assert len(a) == len(b) and a[4096:] == b[4096:]
++offset, = [i for i in range(4096) if a[i] != b[i]]
++assert a[offset] == ord('X') and b[offset] == ord('L')
++for image in ('ext2.img', 'ext4.img'):
++    out = dest / image
++    shutil.copyfile(image, out)
++    with out.open('r+b') as f:
++        for name, old, new in [('plain', a, b), ('noted', b, a)]:
++            block = int(subprocess.check_output(['debugfs', '-R', f'bmap /{name} 0', image]))
++            assert block > 0
++            f.seek(block * 4096)
++            assert f.read(4096) == old[:4096]
++            f.seek(block * 4096 + offset)
++            f.write(new[offset:offset+1])
++shutil.copyfile('init.cpio', dest/'init.cpio')
+
+From 4b48b5a3872cfd995d5fbdc9225878fcea870721 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:21:44 -0800
+Subject: [PATCH 2/3] ext4: test private executable profiles on built-in
+ non-DAX mappings
+
+Experimental positive control for the disk benchmark. Keep the ext4 page_mkwrite callback. This hard-wired dependency on built-in ext4 and duplication of vm_operations are unsuitable as a general filesystem interface.
+---
+ fs/ext4/file.c | 13 +++++++++++++
+ mm/filemap.c   |  8 ++++++++
+ mm/internal.h  |  7 +++++++
+ 3 files changed, 28 insertions(+)
+
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+index 7a8b309..117b1f7 100644
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -804,6 +804,19 @@ static const struct vm_operations_struct ext4_file_vm_ops = {
+ 	.page_mkwrite   = ext4_page_mkwrite,
+ };
+ 
++#if defined(CONFIG_EXEC_PAGE_PROFILE) && defined(CONFIG_EXT4_FS)
++/* Built-in ext4 experiment only. Keep the filesystem write fault handler. */
++extern vm_fault_t exec_profile_map_pages(struct vm_fault *, pgoff_t, pgoff_t);
++
++const struct vm_operations_struct ext4_profile_vm_ops = {
++	.fault		= filemap_fault,
++	.map_pages	= exec_profile_map_pages,
++	.page_mkwrite	= ext4_page_mkwrite,
++};
++
++const struct vm_operations_struct *const ext4_plain_vm_ops = &ext4_file_vm_ops;
++#endif
++
+ static int ext4_file_mmap_prepare(struct vm_area_desc *desc)
+ {
+ 	int ret;
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 711747c..15d0dce 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -4052,6 +4052,10 @@ const struct vm_operations_struct profiled_file_ops = {
+ 	.page_mkwrite	= filemap_page_mkwrite,
+ };
+ 
++#ifdef CONFIG_EXT4_FS
++extern const struct vm_operations_struct *const ext4_plain_vm_ops;
++#endif
++
+ void filemap_try_profile(struct file *file, const struct vm_operations_struct **ops,
+ 			 void **priv)
+ {
+@@ -4061,6 +4065,10 @@ void filemap_try_profile(struct file *file, const struct vm_operations_struct **
+ 		return;
+ 	if (*ops == &generic_file_vm_ops)
+ 		profiled = &profiled_file_ops;
++#ifdef CONFIG_EXT4_FS
++	else if (*ops == ext4_plain_vm_ops)
++		profiled = &ext4_profile_vm_ops;
++#endif
+ 	else
+ 		profiled = shmem_profile_ops(*ops);
+ 	if (!profiled)
+diff --git a/mm/internal.h b/mm/internal.h
+index 18145af..fce0c72 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1663,12 +1663,19 @@ extern const struct vm_operations_struct profiled_file_ops;
+ extern const struct vm_operations_struct profile_anon_ops;
+ extern const struct vm_operations_struct profile_shmem_ops;
+ 
++#ifdef CONFIG_EXT4_FS
++extern const struct vm_operations_struct ext4_profile_vm_ops;
++#endif
++
+ /* Teardown must not dereference unrelated drivers' operation tables. */
+ static inline bool vma_has_exec_profile(const struct vm_area_struct *vma)
+ {
+ 	return vma->vm_private_data &&
+ 		(vma->vm_ops == &profiled_file_ops ||
+ 		 vma->vm_ops == &profile_shmem_ops ||
++#ifdef CONFIG_EXT4_FS
++		 vma->vm_ops == &ext4_profile_vm_ops ||
++#endif
+ 		 vma->vm_ops == &profile_anon_ops);
+ }
+ 
+
+From 0dc5ac7b2af78c55fe9ee908cc9927b1f98b4260 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:22:59 -0800
+Subject: [PATCH 3/3] tools/mm: record single and mixed profile results and
+ disk placement controls
+
+---
+ tools/mm/exec-profile/disk/README.md    | 30 +++++++++++++++++++++++++
+ tools/mm/exec-profile/disk/combined.csv | 12 ++++++++++
+ tools/mm/exec-profile/disk/control.csv  |  9 ++++++++
+ tools/mm/exec-profile/disk/normal.csv   | 12 ++++++++++
+ tools/mm/exec-profile/disk/single.csv   |  9 ++++++++
+ tools/mm/exec-profile/disk/swapped.csv  | 12 ++++++++++
+ 6 files changed, 84 insertions(+)
+ create mode 100644 tools/mm/exec-profile/disk/combined.csv
+ create mode 100644 tools/mm/exec-profile/disk/control.csv
+ create mode 100644 tools/mm/exec-profile/disk/normal.csv
+ create mode 100644 tools/mm/exec-profile/disk/single.csv
+ create mode 100644 tools/mm/exec-profile/disk/swapped.csv
+
+diff --git a/tools/mm/exec-profile/disk/README.md b/tools/mm/exec-profile/disk/README.md
+index 34fd24e..5c4b523 100644
+--- a/tools/mm/exec-profile/disk/README.md
++++ b/tools/mm/exec-profile/disk/README.md
+@@ -54,3 +54,33 @@ no claim about physical storage latency, peak RSS or system memory freed.
+ probe.c is a separate synthetic guest init. Build statically and boot as
+ /init with /proc and /dev/console in the initramfs and QEMU isa-debug-exit
+ at port 0xf4. Expect 448 PROBE rows, two SPLIT rows, LIFETIME 64 and FINISHED.
++
++## Results from the x86-64 QEMU experiment
++
++The CSVs report per-arm medians, the median of paired CPU percentage
++changes and the low and high boot medians. Negative changes indicate
++savings. These are descriptive results from one emulated platform. Boot
++replicates share a host, disk images and training input.
++
++* control.csv uses the linker-aware kernel before the ext4 pilot and
++  an 85-page colon-only profile. ext4 ignores it as expected.
++* single.csv uses the ext4 pilot and the same 85-page profile.
++* normal.csv and swapped.csv use the pilot and a 113-page union of
++  startup and loop observations, three boots per placement.
++* combined.csv pools those six boots. The held-out function case was
++  never used in training. Only the two disk arms swap positions.
++
++Across all six combined-profile boots the median CPU difference favored
++the profile for warm startup and the loop on all three filesystems.
++On ext4, startup dropped from 2890 to 2612 KiB RSS and paired CPU fell
++1.64%. The loop saved 256 KiB and 1.07%. The function saved 112 KiB,
++but added four median minor faults and showed no consistent CPU gain.
++After eviction, ext4 paired CPU boot medians spanned -10.20% to +9.07%.
++The sign changed with disk placement. Treat cold CPU as unresolved.
++
++The test runs produced 5016 application rows across twelve measured
++boots. Both kernels also finished 448 synthetic probe rows and 64
++lifetime iterations each. The two sets of synthetic rows were identical.
++For each training choice, 42 loadable builtin cases matched between
++the ordinary Bash build and both final binaries on the host.
++No production speedup or absence of regressions can be inferred.
+diff --git a/tools/mm/exec-profile/disk/combined.csv b/tools/mm/exec-profile/disk/combined.csv
+new file mode 100644
+index 0000000..823aebf
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/combined.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,16990.5,16883.0,-0.87,-2.42,-0.15,126.0,126.5,2872.0,2580.0,1912.0,1626.0,2.0,2.0
++ext2-function,7631.0,7614.5,-0.03,-0.81,0.47,130.0,134.0,2880.0,2728.0,1926.0,1778.0,0.0,0.0
++ext2-startup,7200.0,7074.5,-1.83,-2.22,-1.17,127.0,127.0,2870.0,2606.0,1916.0,1656.0,0.0,0.0
++ext2-work,14071.0,13933.0,-1.01,-1.24,-0.7,129.0,128.0,2884.0,2614.0,1916.0,1644.0,0.0,0.0
++ext4-evict,15235.5,15119.0,-1.37,-10.2,9.07,126.0,126.0,2874.0,2612.0,1912.0,1656.0,2.0,2.0
++ext4-function,7627.0,7617.0,-0.03,-0.6,0.28,130.0,134.0,2882.0,2770.0,1908.0,1786.0,0.0,0.0
++ext4-startup,7209.5,7100.5,-1.64,-2.22,-0.97,127.0,127.5,2890.0,2612.0,1916.0,1660.0,0.0,0.0
++ext4-work,14084.0,13941.5,-1.07,-1.23,-0.99,129.0,129.0,2878.0,2622.0,1912.0,1660.0,0.0,0.0
++ram-function,7625.5,7622.0,-0.05,-0.48,0.51,130.0,134.0,2886.0,2732.0,1922.0,1774.0,0.0,0.0
++ram-startup,7206.0,7058.5,-1.91,-2.34,-1.52,127.0,127.0,2892.0,2614.0,1920.0,1652.0,0.0,0.0
++ram-work,14061.0,13929.0,-0.94,-1.23,-0.84,128.0,129.0,2892.0,2622.0,1932.0,1660.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/disk/control.csv b/tools/mm/exec-profile/disk/control.csv
+new file mode 100644
+index 0000000..7deda48
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/control.csv
+@@ -0,0 +1,9 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,16824.5,16579.5,-1.08,-2.09,-0.8,126.0,126.5,2896.0,2488.0,1926.0,1540.0,2.0,2.0
++ext2-startup,7235.5,7016.5,-2.95,-3.12,-2.79,128.0,127.0,2832.0,2504.0,1888.0,1554.0,0.0,0.0
++ext2-work,14049.5,14120.0,0.45,0.24,0.53,128.0,136.0,2868.0,2796.0,1898.0,1858.0,0.0,0.0
++ext4-evict,15240.0,16548.5,1.26,0.07,9.99,126.5,126.5,2872.0,2852.0,1910.0,1902.0,2.0,2.0
++ext4-startup,7185.5,7228.5,0.25,0.14,0.55,126.5,127.0,2844.0,2900.0,1860.0,1930.0,0.0,0.0
++ext4-work,14114.0,14069.0,-0.06,-0.16,0.1,129.5,129.0,2890.0,2882.0,1916.0,1914.0,0.0,0.0
++ram-startup,7205.5,7023.5,-2.88,-3.16,-2.46,127.0,127.5,2862.0,2482.0,1886.0,1488.0,0.0,0.0
++ram-work,14065.0,14095.0,0.22,0.04,0.31,129.0,135.5,2876.0,2802.0,1902.0,1832.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/disk/normal.csv b/tools/mm/exec-profile/disk/normal.csv
+new file mode 100644
+index 0000000..cdbb608
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/normal.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,16976.0,16959.5,-0.48,-0.78,-0.15,126.0,127.0,2870.0,2614.0,1908.0,1660.0,2.0,2.0
++ext2-function,7618.0,7610.0,-0.18,-0.81,0.41,129.0,134.0,2876.0,2728.0,1940.0,1782.0,0.0,0.0
++ext2-startup,7196.0,7074.5,-1.76,-2.08,-1.17,127.0,127.5,2880.0,2598.0,1920.0,1624.0,0.0,0.0
++ext2-work,14077.5,13928.5,-1.13,-1.24,-0.78,129.0,128.0,2886.0,2606.0,1916.0,1640.0,0.0,0.0
++ext4-evict,15209.0,16457.5,0.42,-1.95,9.07,126.0,126.0,2870.0,2632.0,1888.0,1666.0,2.0,2.0
++ext4-function,7623.0,7606.0,-0.04,-0.6,0.28,129.0,134.0,2868.0,2774.0,1906.0,1796.0,0.0,0.0
++ext4-startup,7208.0,7078.0,-1.64,-1.85,-1.53,127.0,126.5,2868.0,2622.0,1908.0,1666.0,0.0,0.0
++ext4-work,14084.0,13942.0,-1.06,-1.12,-0.99,129.0,128.5,2876.0,2610.0,1912.0,1652.0,0.0,0.0
++ram-function,7623.5,7618.5,-0.12,-0.48,0.51,130.0,134.0,2894.0,2708.0,1912.0,1762.0,0.0,0.0
++ram-startup,7207.5,7056.5,-1.94,-2.34,-1.76,127.0,127.0,2906.0,2612.0,1920.0,1656.0,0.0,0.0
++ram-work,14064.0,13929.0,-0.94,-1.01,-0.89,128.0,128.0,2904.0,2640.0,1932.0,1660.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/disk/single.csv b/tools/mm/exec-profile/disk/single.csv
+new file mode 100644
+index 0000000..10a70b3
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/single.csv
+@@ -0,0 +1,9 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,16947.0,16874.0,-0.77,-0.82,-0.76,126.0,126.0,2902.0,2484.0,1938.0,1512.0,2.0,2.0
++ext2-startup,7198.5,7018.5,-2.56,-3.27,-2.15,127.0,127.0,2850.0,2478.0,1888.0,1490.0,0.0,0.0
++ext2-work,14060.0,14106.0,0.15,0.08,0.37,128.0,136.0,2892.0,2820.0,1920.0,1852.0,0.0,0.0
++ext4-evict,15286.0,16549.5,0.32,-0.99,8.98,127.0,126.0,2886.0,2464.0,1914.0,1492.0,2.0,2.0
++ext4-startup,7213.5,7014.0,-2.65,-2.82,-2.49,127.0,127.0,2874.0,2444.0,1942.0,1472.0,0.0,0.0
++ext4-work,14076.5,14121.5,0.18,0.03,0.36,128.0,136.0,2856.0,2806.0,1900.0,1840.0,0.0,0.0
++ram-startup,7207.0,7006.5,-2.93,-3.2,-2.46,127.0,127.5,2874.0,2496.0,1926.0,1516.0,0.0,0.0
++ram-work,14084.5,14114.0,0.18,0.16,0.2,128.0,136.0,2878.0,2806.0,1912.0,1830.0,0.0,0.0
+diff --git a/tools/mm/exec-profile/disk/swapped.csv b/tools/mm/exec-profile/disk/swapped.csv
+new file mode 100644
+index 0000000..6618fe7
+--- /dev/null
++++ b/tools/mm/exec-profile/disk/swapped.csv
+@@ -0,0 +1,12 @@
++workload,plain_us,note_us,paired_cpu_pct,boot_low_pct,boot_high_pct,plain_minor,note_minor,plain_rss_kib,note_rss_kib,plain_exec_kib,note_exec_kib,plain_major,note_major
++ext2-evict,17024.5,16641.5,-1.55,-2.42,-1.27,127.0,126.0,2882.0,2554.0,1912.0,1594.0,2.0,2.0
++ext2-function,7635.5,7628.0,0.11,-0.2,0.47,130.0,135.0,2892.0,2730.0,1916.0,1774.0,0.0,0.0
++ext2-startup,7208.5,7073.5,-1.99,-2.22,-1.68,128.0,127.0,2816.0,2618.0,1850.0,1666.0,0.0,0.0
++ext2-work,14069.0,13949.0,-0.88,-1.03,-0.7,129.0,129.0,2882.0,2622.0,1914.0,1648.0,0.0,0.0
++ext4-evict,16686.0,15097.0,-2.53,-10.2,-0.82,126.0,127.0,2876.0,2594.0,1916.0,1652.0,2.0,2.0
++ext4-function,7639.5,7622.0,0.01,-0.26,0.21,130.0,135.0,2888.0,2762.0,1914.0,1784.0,0.0,0.0
++ext4-startup,7212.0,7122.0,-1.64,-2.22,-0.97,127.0,129.0,2912.0,2586.0,1936.0,1626.0,0.0,0.0
++ext4-work,14085.0,13939.5,-1.1,-1.23,-1.04,128.5,129.0,2890.0,2634.0,1916.0,1660.0,0.0,0.0
++ram-function,7630.0,7640.0,0.02,-0.2,0.09,130.0,134.0,2882.0,2774.0,1940.0,1788.0,0.0,0.0
++ram-startup,7205.0,7059.5,-1.81,-2.16,-1.52,127.0,128.0,2874.0,2626.0,1926.0,1652.0,0.0,0.0
++ram-work,14059.0,13930.0,-0.97,-1.23,-0.84,129.0,129.0,2876.0,2620.0,1936.0,1666.0,0.0,0.0
