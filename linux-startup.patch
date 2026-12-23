@@ -1,0 +1,771 @@
+From 4a415060738264d2df8546a60ef9ef6de3093f16 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 15:56:00 -0800
+Subject: [PATCH 1/2] mm: prototype first-page executable fault-around profiles
+
+---
+ mm/Kconfig    |   9 +++
+ mm/filemap.c  | 164 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ mm/internal.h |  20 ++++++
+ mm/shmem.c    |  37 ++++++++++++
+ mm/vma.c      |  17 ++++++
+ mm/vma_init.c |  10 +++
+ 6 files changed, 251 insertions(+), 6 deletions(-)
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+index ca3f146..c775b89 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1382,3 +1382,12 @@ config FIND_NORMAL_PAGE
+ source "mm/damon/Kconfig"
+ 
+ endmenu
++
++config EXEC_PAGE_PROFILE
++	bool "Experimental executable page profiles"
++	depends on X86_64 && BINFMT_ELF && SHMEM
++	help
++	  Allow executable mappings to opt in to sparse fault-around using
++	  a bitmap following the ELF program header table on the first page.
++	  No extra disk reads are issued to obtain the bitmap. This is an
++	  experimental format. If unsure, say N.
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 024b71d..1ebb189 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -11,6 +11,7 @@
+  * the NFS filesystem used to do this differently, for example)
+  */
+ #include <linux/export.h>
++#include <linux/elf.h>
+ #include <linux/compiler.h>
+ #include <linux/dax.h>
+ #include <linux/fs.h>
+@@ -3633,8 +3634,115 @@ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+ 	return false;
+ }
+ 
+-static struct folio *next_uptodate_folio(struct xa_state *xas,
+-		struct address_space *mapping, pgoff_t end_pgoff)
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++/* Private x86-64 convention. The last PHDR describes the following note. */
++struct exec_page_note {
++	u32 namesz, descsz, type;
++	char name[8];
++	u32 shift, reserved, words;
++	unsigned long bits[];
++};
++
++struct exec_page_profile {
++	u32 words, misses;
++	unsigned long bits[];
++};
++
++static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
++{
++	const struct elf64_phdr *ph;
++	const struct exec_page_note *note;
++	struct exec_page_profile *p;
++	unsigned int count = READ_ONCE(e->e_phnum);
++	size_t off = sizeof(*e) + count * sizeof(*ph);
++	u32 words;
++
++	if (!count || off > PAGE_SIZE - sizeof(*note) ||
++	    memcmp(e->e_ident, ELFMAG, SELFMAG) ||
++	    e->e_ident[EI_CLASS] != ELFCLASS64 || e->e_ident[EI_DATA] != ELFDATA2LSB ||
++	    e->e_machine != EM_X86_64 || e->e_phoff != sizeof(*e) ||
++	    e->e_phentsize != sizeof(*ph))
++		return NULL;
++
++	ph = (const void *)(e + 1);
++	ph += count - 1;
++	if (ph->p_type != PT_NOTE || ph->p_offset != off)
++		return NULL;
++
++	note = (const void *)(ph + 1);
++	words = READ_ONCE(note->words);
++	if (!words || words > (PAGE_SIZE - off - sizeof(*note)) / sizeof(long) ||
++	    ph->p_filesz != struct_size(note, bits, words) ||
++	    note->namesz != 8 || note->descsz != 12 + words * sizeof(long) ||
++	    note->type != 1 || memcmp(note->name, "LNXFAPR", 8) ||
++	    note->shift != PAGE_SHIFT || note->reserved)
++		return NULL;
++
++	p = kmalloc(struct_size(p, bits, words),
++		    GFP_NOWAIT | __GFP_ACCOUNT | __GFP_NOWARN);
++	if (p) {
++		p->words = words;
++		p->misses = 0;
++		memcpy(p->bits, note->bits, words * sizeof(long));
++	}
++	return p;
++}
++
++static struct exec_page_profile *get_exec_profile(struct file *file)
++{
++	struct address_space *mapping = file->f_mapping;
++	struct exec_page_profile *p = NULL;
++	struct folio *folio;
++
++	if (i_size_read(mapping->host) < PAGE_SIZE)
++		return NULL;
++	folio = filemap_get_folio(mapping, 0);
++	if (IS_ERR(folio))
++		return NULL;
++	if (folio_trylock(folio)) {
++		if (folio->mapping == mapping && !folio->index &&
++		    folio_test_uptodate(folio) && !folio_contain_hwpoisoned_page(folio))
++			p = copy_exec_note(folio_address(folio));
++		folio_unlock(folio);
++	}
++	folio_put(folio);
++	return p;
++}
++
++static inline unsigned long exec_profile_mask(struct vm_fault *vmf,
++					      pgoff_t *first, pgoff_t *last)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct exec_page_profile *p = vma->vm_private_data;
++	unsigned long mask;
++	u32 misses;
++
++	if (!p || !(vma->vm_flags & VM_EXEC) || (vma->vm_flags & VM_SEQ_READ) ||
++	    *last >= p->words * BITS_PER_LONG || *last - *first >= BITS_PER_LONG ||
++	    vmf->pgoff < *first || vmf->pgoff > *last)
++		return 0;
++
++	misses = READ_ONCE(p->misses);
++	if (misses >= 2)
++		return 0;
++	mask = bitmap_read(p->bits, *first, *last - *first + 1);
++	if (!(mask & BIT(vmf->pgoff - *first))) {
++		/* A racing miss may delay fallback. Coverage is only a hint. */
++		if (mask)
++			WRITE_ONCE(p->misses, misses + 1);
++		return 0;
++	}
++
++	*last = *first + __fls(mask);
++	*first += __ffs(mask);
++	mask >>= __ffs(mask);
++	return mask & (mask + 1) ? mask : 0;
++}
++#endif
++
++static __always_inline struct folio *next_uptodate_folio(struct xa_state *xas,
++		struct address_space *mapping, pgoff_t end_pgoff,
++		unsigned long mask, pgoff_t first)
+ {
+ 	struct folio *folio = xas_next_entry(xas, end_pgoff);
+ 	unsigned long max_idx;
+@@ -3644,6 +3752,8 @@ static struct folio *next_uptodate_folio(struct xa_state *xas,
+ 			return NULL;
+ 		if (xas_retry(xas, folio))
+ 			continue;
++		if (mask && !(mask & BIT(xas->xa_index - first)))
++			continue;
+ 		if (xa_is_value(folio))
+ 			continue;
+ 		if (!folio_try_get(folio))
+@@ -3803,8 +3913,8 @@ out:
+ 	return ret;
+ }
+ 
+-vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+-			     pgoff_t start_pgoff, pgoff_t end_pgoff)
++static __always_inline vm_fault_t map_range(struct vm_fault *vmf,
++		pgoff_t start_pgoff, pgoff_t end_pgoff, unsigned long mask)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct file *file = vma->vm_file;
+@@ -3819,7 +3929,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 	unsigned short mmap_miss = 0, mmap_miss_saved;
+ 
+ 	rcu_read_lock();
+-	folio = next_uptodate_folio(&xas, mapping, end_pgoff);
++	folio = next_uptodate_folio(&xas, mapping, end_pgoff, mask, start_pgoff);
+ 	if (!folio)
+ 		goto out;
+ 
+@@ -3866,7 +3976,8 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 					nr_pages, &rss, &mmap_miss, file_end);
+ 
+ 		folio_unlock(folio);
+-	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff)) != NULL);
++	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff,
++					     mask, start_pgoff)) != NULL);
+ 	add_mm_counter(vma->vm_mm, folio_type, rss);
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 	trace_mm_filemap_map_pages(mapping, start_pgoff, end_pgoff);
+@@ -3881,6 +3992,20 @@ out:
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++vm_fault_t exec_profile_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
++{
++	unsigned long mask = exec_profile_mask(vmf, &first, &last);
++
++	return map_range(vmf, first, last, mask);
++}
++#endif
++
++vm_fault_t filemap_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
++{
++	return map_range(vmf, first, last, 0);
++}
+ EXPORT_SYMBOL(filemap_map_pages);
+ 
+ vm_fault_t filemap_page_mkwrite(struct vm_fault *vmf)
+@@ -3915,6 +4040,33 @@ const struct vm_operations_struct generic_file_vm_ops = {
+ 	.page_mkwrite	= filemap_page_mkwrite,
+ };
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++const struct vm_operations_struct profiled_file_ops = {
++	.fault		= filemap_fault,
++	.map_pages	= exec_profile_map_pages,
++	.page_mkwrite	= filemap_page_mkwrite,
++};
++
++void filemap_try_profile(struct file *file, const struct vm_operations_struct **ops,
++			 void **priv)
++{
++	const struct vm_operations_struct *profiled;
++
++	if (*priv)
++		return;
++	if (*ops == &generic_file_vm_ops)
++		profiled = &profiled_file_ops;
++	else
++		profiled = shmem_profile_ops(*ops);
++	if (!profiled)
++		return;
++
++	*priv = get_exec_profile(file);
++	if (*priv)
++		*ops = profiled;
++}
++#endif
++
+ /* This is used for a general mmap of a disk file */
+ 
+ int generic_file_mmap(struct file *file, struct vm_area_struct *vma)
+diff --git a/mm/internal.h b/mm/internal.h
+index 1561fc2..18145af 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1657,4 +1657,24 @@ static inline bool reclaim_pt_is_enabled(unsigned long start, unsigned long end,
+ void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm);
+ int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm);
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++vm_fault_t exec_profile_map_pages(struct vm_fault *vmf, pgoff_t first, pgoff_t last);
++extern const struct vm_operations_struct profiled_file_ops;
++extern const struct vm_operations_struct profile_anon_ops;
++extern const struct vm_operations_struct profile_shmem_ops;
++
++/* Teardown must not dereference unrelated drivers' operation tables. */
++static inline bool vma_has_exec_profile(const struct vm_area_struct *vma)
++{
++	return vma->vm_private_data &&
++		(vma->vm_ops == &profiled_file_ops ||
++		 vma->vm_ops == &profile_shmem_ops ||
++		 vma->vm_ops == &profile_anon_ops);
++}
++
++const struct vm_operations_struct *shmem_profile_ops(const struct vm_operations_struct *ops);
++void filemap_try_profile(struct file *file, const struct vm_operations_struct **ops,
++			 void **priv);
++#endif
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 5a3f0f7..671bc87 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -282,11 +282,19 @@ EXPORT_SYMBOL_GPL(shmem_mapping);
+ 
+ bool vma_is_anon_shmem(const struct vm_area_struct *vma)
+ {
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if (vma->vm_ops == &profile_anon_ops)
++		return true;
++#endif
+ 	return vma->vm_ops == &shmem_anon_vm_ops;
+ }
+ 
+ bool vma_is_shmem(const struct vm_area_struct *vma)
+ {
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if (vma->vm_ops == &profile_shmem_ops)
++		return true;
++#endif
+ 	return vma_is_anon_shmem(vma) || vma->vm_ops == &shmem_vm_ops;
+ }
+ 
+@@ -5305,6 +5313,35 @@ static const struct vm_operations_struct shmem_anon_vm_ops = {
+ #endif
+ };
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++const struct vm_operations_struct profile_shmem_ops = {
++	.fault		= shmem_fault,
++	.map_pages	= exec_profile_map_pages,
++#ifdef CONFIG_NUMA
++	.set_policy     = shmem_set_policy,
++	.get_policy     = shmem_get_policy,
++#endif
++};
++
++const struct vm_operations_struct profile_anon_ops = {
++	.fault		= shmem_fault,
++	.map_pages	= exec_profile_map_pages,
++#ifdef CONFIG_NUMA
++	.set_policy     = shmem_set_policy,
++	.get_policy     = shmem_get_policy,
++#endif
++};
++
++const struct vm_operations_struct *shmem_profile_ops(const struct vm_operations_struct *ops)
++{
++	if (ops == &shmem_vm_ops)
++		return &profile_shmem_ops;
++	if (ops == &shmem_anon_vm_ops)
++		return &profile_anon_ops;
++	return NULL;
++}
++#endif
++
+ int shmem_init_fs_context(struct fs_context *fc)
+ {
+ 	struct shmem_options *ctx;
+diff --git a/mm/vma.c b/mm/vma.c
+index abe0da3..e243f49 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2492,6 +2492,18 @@ static int __mmap_new_vma(struct mmap_state *map, struct vm_area_struct **vmap)
+ 	WARN_ON_ONCE(!arch_validate_flags(map->vm_flags));
+ #endif
+ 
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	if ((vma->vm_flags & VM_EXEC) && vma->vm_file &&
++	    !(vma->vm_flags & (VM_SHARED | VM_WRITE))) {
++		if (map->vm_ops)
++			filemap_try_profile(vma->vm_file, &map->vm_ops,
++					    &map->vm_private_data);
++		else
++			filemap_try_profile(vma->vm_file, &vma->vm_ops,
++					    &vma->vm_private_data);
++	}
++#endif
++
+ 	/* Lock the VMA since it is modified after insertion into VMA tree */
+ 	vma_start_write(vma);
+ 	vma_iter_store_new(vmi, vma);
+@@ -2602,6 +2614,11 @@ static int call_mmap_prepare(struct mmap_state *map)
+ static void set_vma_user_defined_fields(struct vm_area_struct *vma,
+ 		struct mmap_state *map)
+ {
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	/* mmap_prepare can replace the private data of a merged mapping. */
++	if (vma_has_exec_profile(vma))
++		kfree(vma->vm_private_data);
++#endif
+ 	if (map->vm_ops)
+ 		vma->vm_ops = map->vm_ops;
+ 	vma->vm_private_data = map->vm_private_data;
+diff --git a/mm/vma_init.c b/mm/vma_init.c
+index 3c0b659..12d7fd6 100644
+--- a/mm/vma_init.c
++++ b/mm/vma_init.c
+@@ -49,6 +49,11 @@ static void vm_area_init_from(const struct vm_area_struct *src,
+ 	dest->vm_pgoff = src->vm_pgoff;
+ 	dest->vm_file = src->vm_file;
+ 	dest->vm_private_data = src->vm_private_data;
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	/* Prediction state belongs only to the original VMA. */
++	if (vma_has_exec_profile(src))
++		dest->vm_private_data = NULL;
++#endif
+ 	vm_flags_init(dest, src->vm_flags);
+ 	memcpy(&dest->vm_page_prot, &src->vm_page_prot,
+ 	       sizeof(dest->vm_page_prot));
+@@ -148,5 +153,10 @@ void vm_area_free(struct vm_area_struct *vma)
+ 	vma_numab_state_free(vma);
+ 	free_anon_vma_name(vma);
+ 	vma_pfnmap_track_ctx_release(vma);
++#ifdef CONFIG_EXEC_PAGE_PROFILE
++	/* A vm_ops->close hook would prevent normal VMA merging. */
++	if (vma_has_exec_profile(vma))
++		kfree(vma->vm_private_data);
++#endif
+ 	kmem_cache_free(vm_area_cachep, vma);
+ }
+
+From 10b8aa9dfa8da3fb82db0299580092fe9215fc1b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 15:57:40 -0800
+Subject: [PATCH 2/2] mm: accept GNU ld note order and add fixed-size profile
+ generator and parser tests
+
+---
+ mm/filemap.c                    |  19 ++++--
+ tools/mm/exec-profile/README.md |  31 +++++++++
+ tools/mm/exec-profile/link.py   |  70 ++++++++++++++++++++
+ tools/mm/exec-profile/stamp.py  | 111 ++++++++++++++++++++++++++++++++
+ tools/mm/exec-profile/test.sh   |  66 +++++++++++++++++++
+ 5 files changed, 290 insertions(+), 7 deletions(-)
+ create mode 100644 tools/mm/exec-profile/README.md
+ create mode 100644 tools/mm/exec-profile/link.py
+ create mode 100644 tools/mm/exec-profile/stamp.py
+ create mode 100644 tools/mm/exec-profile/test.sh
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 1ebb189..711747c 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3635,7 +3635,7 @@ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+ }
+ 
+ #ifdef CONFIG_EXEC_PAGE_PROFILE
+-/* Private x86-64 convention. The last PHDR describes the following note. */
++/* Private x86-64 convention. The profile immediately follows the PHDR table. */
+ struct exec_page_note {
+ 	u32 namesz, descsz, type;
+ 	char name[8];
+@@ -3665,19 +3665,24 @@ static struct exec_page_profile *copy_exec_note(const struct elf64_hdr *e)
+ 		return NULL;
+ 
+ 	ph = (const void *)(e + 1);
+-	ph += count - 1;
+-	if (ph->p_type != PT_NOTE || ph->p_offset != off)
+-		return NULL;
+-
+-	note = (const void *)(ph + 1);
++	note = (const void *)(ph + count);
+ 	words = READ_ONCE(note->words);
+ 	if (!words || words > (PAGE_SIZE - off - sizeof(*note)) / sizeof(long) ||
+-	    ph->p_filesz != struct_size(note, bits, words) ||
+ 	    note->namesz != 8 || note->descsz != 12 + words * sizeof(long) ||
+ 	    note->type != 1 || memcmp(note->name, "LNXFAPR", 8) ||
+ 	    note->shift != PAGE_SHIFT || note->reserved)
+ 		return NULL;
+ 
++	/* Only search for a covering PT_NOTE after matching the profile.
++	 * GNU ld can group multiple adjacent notes into one segment.
++	 */
++	for (; count; count--, ph++)
++		if (ph->p_type == PT_NOTE && ph->p_offset == off &&
++		    ph->p_filesz >= struct_size(note, bits, words))
++			break;
++	if (!count)
++		return NULL;
++
+ 	p = kmalloc(struct_size(p, bits, words),
+ 		    GFP_NOWAIT | __GFP_ACCOUNT | __GFP_NOWARN);
+ 	if (p) {
+diff --git a/tools/mm/exec-profile/README.md b/tools/mm/exec-profile/README.md
+new file mode 100644
+index 0000000..e04428c
+--- /dev/null
++++ b/tools/mm/exec-profile/README.md
+@@ -0,0 +1,31 @@
++# First-page profile experiment
++
++The first mm patch targets Linux v6.18 on x86-64 with 4 KiB pages and
++CONFIG_EXEC_PAGE_PROFILE. It uses the private LNXFAPR convention. Its
++QEMU measurements do not establish native performance. stamp.py is the
++original experimental packer for specific lab layouts. It can invalidate
++build IDs and signatures. Use disposable files only.
++
++The follow-up accepts a covering PT_NOTE in GNU ld order. To run its
++userspace parser and link checks from the source root, use
++
++    sh tools/mm/exec-profile/test.sh
++
++The harness extracts the parser, substitutes userspace allocation and ELF
++types and runs with UBSan. It does not exercise faults or VMA lifetime.
++
++With GNU ld.bfd 2.44 and GCC, generate a fixed-size placeholder, train on
++that exact layout with fault-around disabled, then relink the same objects.
++
++    python3 link.py pie 32 note
++    gcc -pie main.o note.s -Wl,-T,note.ld -o training
++    # Record HOT,task,/demo,file_size,first_file_page,hex_mask rows in hot.csv
++    python3 link.py pie 32 note --train training hot.csv /demo
++    gcc -pie main.o note.s -Wl,-T,note.ld -o final
++
++Use lowercase .s to avoid C preprocessor expansion. One word covers 64
++file pages. Choose enough for the largest hot file offset. Verify that the
++full note fits in page zero, and compare executable LOAD offsets, addresses
++and bytes as in test.sh. Discard the profile if any differ. Use an unmodified
++kernel for training since a placeholder contains an empty bitmap.
++The linker variant has not been booted or performance tested.
+diff --git a/tools/mm/exec-profile/link.py b/tools/mm/exec-profile/link.py
+new file mode 100644
+index 0000000..0f18972
+--- /dev/null
++++ b/tools/mm/exec-profile/link.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: GPL-2.0
++"""Emit a GNU ld script and assembly input for a fixed-capacity profile."""
++import argparse
++import re
++import subprocess
++from pathlib import Path
++
++from stamp import H, P, hits
++
++
++def script(mode):
++    output = subprocess.check_output(['ld.bfd', '-' + mode, '--verbose'], text=True)
++    # Use the target linker's default script rather than vendoring one.
++    body = re.split(r'^={10,}$', output, flags=re.M)
++    if len(body) != 3 or body[1].count('SIZEOF_HEADERS;') != 1:
++        raise ValueError('unsupported GNU ld default script')
++    return body[1].replace('SIZEOF_HEADERS;', '''SIZEOF_HEADERS;
++  .note.linux.fault_around : { KEEP(*(.note.linux.fault_around)) }
++  .note.gnu.property : { *(.note.gnu.property) }''')
++
++
++def executable(data):
++    h = H.unpack_from(data)
++    if (h[0][:7] != b'\x7fELF\x02\x01\x01' or h[2] != 62 or
++            h[5] != H.size or h[9] != P.size or not 0 < h[10] <= 71):
++        raise ValueError('expected x86-64 ELF')
++    ph = [P.unpack_from(data, H.size + i * P.size) for i in range(h[10])]
++    return [(p[2], p[3], data[p[2]:p[2]+p[5]]) for p in ph
++            if p[0] == 1 and p[1] & 1]
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('mode', choices=['pie', 'no-pie', 'shared'])
++    parser.add_argument('words', type=int)
++    parser.add_argument('prefix')
++    parser.add_argument('--train', nargs=3, metavar=('ELF', 'LOG', 'NAME'))
++    args = parser.parse_args()
++    if not 1 <= args.words <= 400:
++        parser.error('choose 1..400 words and verify first-page fit after linking')
++    mask = 0
++    if args.train:
++        src, log, name = args.train
++        data = Path(src).read_bytes()
++        code = executable(data)
++        pages = hits(log, name, len(data))
++        if not pages:
++            parser.error('no matching observations')
++        for page in pages:
++            if not 0 <= page < args.words * 64 or not any(
++                    off // 4096 <= page < (off + len(blob) + 4095) // 4096
++                    for off, _, blob in code):
++                parser.error('page outside executable range or bitmap')
++            mask |= 1 << page
++    asm = f""".section .note.linux.fault_around,"a",@note
++.balign 4
++.long 8, {12 + args.words * 8}, 1
++.asciz "LNXFAPR"
++.long 12, 0, {args.words}
++"""
++    for _ in range(args.words):
++        asm += f'.quad {mask & ((1 << 64) - 1):#x}\n'
++        mask >>= 64
++    asm += '.section .note.GNU-stack,"",@progbits\n'
++    Path(args.prefix + '.ld').write_text(script(args.mode))
++    Path(args.prefix + '.s').write_text(asm)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/mm/exec-profile/stamp.py b/tools/mm/exec-profile/stamp.py
+new file mode 100644
+index 0000000..eb4fb02
+--- /dev/null
++++ b/tools/mm/exec-profile/stamp.py
+@@ -0,0 +1,111 @@
++"""Experimental first-page PT_NOTE packer for the measured x86-64 ELF layouts."""
++import hashlib,os,struct,sys
++from pathlib import Path
++H=struct.Struct('<16sHHIQQQIHHHHHH')
++S=struct.Struct('<IIQQQQIIQQ')
++P=struct.Struct('<IIQQQQQQ')
++NAME=b'.note.linux.fault_around\0'
++def check(cond):
++    if not cond: raise ValueError('unsupported ELF, profile, or input mismatch')
++def hits(log,name,size):
++    hot=set()
++    for line in Path(log).read_text().splitlines():
++        if not line.startswith('HOT,'): continue
++        _,_,path,length,first,mask=line.split(',')
++        if path==name:
++            check(int(length)==size)
++            hot.update(int(first)+i for i in range(64) if int(mask,16)>>i&1)
++    return hot
++
++# Repack only the linker's initial read-only metadata. Reject other layouts.
++META=set('''.interp .note.gnu.property .note.gnu.build-id .note.ABI-tag .hash .gnu.hash
++.dynsym .dynstr .gnu.version .gnu.version_r .gnu.version_d .rela.dyn .rela.plt .relr.dyn'''.split())
++PTR={4,5,6,7,23,36,0x6ffffef5,0x6ffffff0,0x6ffffffc,0x6ffffffe}
++def transform(data,hot):
++    h=list(H.unpack_from(data))
++    check(h[0][:7]==b'\x7fELF\x02\x01\x01' and h[1] in (2,3) and h[2]==62)
++    check(h[5]==h[8]==64 and h[9]==56 and h[11]==64 and 0<h[13]<h[12]<0xff00)
++    ph=[list(P.unpack_from(data,64+56*i)) for i in range(h[10])]
++    sh=[list(S.unpack_from(data,h[6]+64*i)) for i in range(h[12])]
++    st=sh[h[13]]
++    strings=data[st[4]:st[4]+st[5]]
++    loads=[p for p in ph if p[0]==1]
++    a,b=loads[:2]
++    start=64+56*len(ph)
++    end=a[5]
++    check(a[1:3]==[4,0] and a[5]==a[6] and a[7]==4096 and start<end<=b[2])
++    check(all(p[2]+p[5]<=len(data) for p in loads))
++    check(data[start+64:start+72]!=b'LNXFAPR\0')
++    for s in sh[1:]:
++        if s[4]>=end:continue
++        name=strings[s[0]:].split(b'\0')[0].decode()
++        check(name in META and start<=s[4] and s[4]+s[5]<=end and s[8]<=8)
++    check(all(any(p[1]&1 and p[2]//4096<=i<(p[2]+p[5]+4095)//4096 for p in loads) for i in hot))
++    out=bytearray(data)
++    delta=56+32+8*(max(hot)//64+1)
++    if delta<=b[2]-end:
++        check(not any(data[end:end+delta]) and end+delta<=b[3]-a[3])
++        out[start+delta:end+delta]=data[start:end]
++        for p in ph:
++            if p is a or p[0]==6 or not p[5]:continue
++            if p[2]<end:
++                check(start<=p[2] and p[2]+p[5]<=end)
++                for j in (2,3,4):p[j]+=delta
++        for s in sh[1:]:
++            if s[4]>=end:continue
++            s[4]+=delta
++            if s[2]&2:s[3]+=delta
++        dyn,=[p for p in ph if p[0]==2]
++        for at in range(dyn[2],dyn[2]+dyn[5],16):
++            tag,v=struct.unpack_from('<QQ',data,at)
++            if tag in PTR and a[3]+start<=v<a[3]+end:
++                struct.pack_into('<Q',out,at+8,v+delta)
++        a[5]+=delta;a[6]+=delta
++    else:
++        # Fixed-address Node fixture. Extend the first R segment downward,
++        # taking the space from the alignment gap before the next large LOAD.
++        check(h[1]==2 and len(loads)>=4 and a[3]==0x400000 and loads[3][7]==2097152)
++        shift=8192
++        split=loads[3][2]
++        check(loads[2][2]+loads[2][5]<=split-shift and not any(data[split-shift:split]))
++        check(h[6]>=split and all(shift%p[7]==0 for p in loads[:3]))
++        out[shift:split]=data[:split-shift]
++        out[:shift]=bytes(shift)
++        for p in ph:
++            if p is not a and p[0]!=6 and p[5] and p[2]<split:
++                check(p[2]+p[5]<=split-shift)
++                p[2]+=shift
++        for s in sh[1:]:
++            if s[4]<split:
++                check(s[4]+s[5]<=split-shift)
++                s[4]+=shift
++        a[3]-=shift;a[4]-=shift;a[5]+=shift;a[6]+=shift
++        hot={i+shift//4096 if i<split//4096 else i for i in hot}
++    words=max(hot)//64+1
++    pos=start+56
++    check(pos+32+words*8<=4096)
++    note=struct.pack('<III8sIII',8,12+8*words,1,b'LNXFAPR\0',12,0,words)
++    note+=sum(1<<i for i in hot).to_bytes(words*8,'little')
++    ph.append([4,4,pos,a[3]+pos,a[4]+pos,len(note),len(note),4])
++    h[10]+=1
++    for i,p in enumerate(ph):
++        if p[0]==6:
++            p[3]=a[3]+64;p[4]=a[4]+64;p[5]=p[6]=56*len(ph)
++        P.pack_into(out,64+i*56,*p)
++    out[pos:pos+len(note)]=note
++    for i,s in enumerate(sh):S.pack_into(out,h[6]+64*i,*s)
++    H.pack_into(out,0,*h)
++    check(len(out)==len(data))
++    return out
++def stamp(src,dest,log,name):
++    data=Path(src).read_bytes()
++    hot=hits(log,name,len(data))
++    if not hot or len(data)<65536:return False
++    out=transform(data,hot)
++    with Path(dest).open('xb') as f:f.write(out)
++    os.chmod(dest,0o755)
++    print(name,len(data),len(out)-len(data),len(hot),hashlib.sha256(data).hexdigest(),hashlib.sha256(out).hexdigest())
++    return True
++if __name__=='__main__':
++    if len(sys.argv)!=5:sys.exit('usage: stamp.py source new-file collect.log /guest/path')
++    if not stamp(*sys.argv[1:]):sys.exit('no eligible hot pages')
+diff --git a/tools/mm/exec-profile/test.sh b/tools/mm/exec-profile/test.sh
+new file mode 100644
+index 0000000..390aea8
+--- /dev/null
++++ b/tools/mm/exec-profile/test.sh
+@@ -0,0 +1,66 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0
++# From the kernel root, run sh tools/mm/exec-profile/test.sh
++set -eu
++kit=$(cd "$(dirname "$0")" && pwd)
++work=$(mktemp -d)
++trap 'rm -rf "$work"' EXIT
++export PYTHONPATH="$kit" PYTHONDONTWRITEBYTECODE=1
++sed -n '/^struct exec_page_note {/,/^static struct exec_page_profile \*get_exec_profile(/{ /^static struct exec_page_profile \*get_exec_profile(/!p; }' mm/filemap.c > "$work/parser.h"
++cd "$work"
++cat > check.c <<'END'
++#include <elf.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <assert.h>
++typedef uint32_t u32;
++#define READ_ONCE(x) (x)
++#define PAGE_SIZE 4096
++#define PAGE_SHIFT 12
++#define struct_size(p,f,n) (sizeof(*(p)) + (n) * sizeof((p)->f[0]))
++#define kmalloc(n,flags) malloc(n)
++#include "parser.h"
++int main(void)
++{
++    _Alignas(8) unsigned char buf[4096];
++    assert(fread(buf, 1, sizeof(buf), stdin) == sizeof(buf));
++    Elf64_Ehdr *h = (void *)buf;
++    struct exec_page_profile *p = copy_exec_note(h);
++    assert(p && p->words == 4 && p->bits[0] == 2);
++    free(p);
++    Elf64_Phdr *ph = (void *)(h+1);
++    struct exec_page_note *note = (void *)(ph+h->e_phnum);
++    note->words = UINT32_MAX;
++    assert(!copy_exec_note(h));
++    note->words = 4;
++    for (int i=0; i<h->e_phnum; ++i)
++        if (ph[i].p_type == PT_NOTE) ph[i].p_filesz = 1;
++    assert(!copy_exec_note(h));
++    h->e_phnum = UINT16_MAX;
++    assert(!copy_exec_note(h));
++}
++END
++sed -i 's/struct elf64_hdr/Elf64_Ehdr/g;s/struct elf64_phdr/Elf64_Phdr/g' parser.h
++gcc -O2 -Wall -Werror -fsanitize=undefined -fno-sanitize-recover=all check.c -o check
++echo 'int answer(void){return 42;} int main(void){return answer()!=42;}' > main.c
++for mode in pie no-pie shared; do
++    for pass in train final; do
++        set --
++        if test "$pass" = final; then
++            echo "HOT,test,/demo,$(stat -c%s train),0,2" > hot
++            set -- --train train hot /demo
++        fi
++        python3 "$kit/link.py" "$mode" 4 note "$@"
++        gcc -fPIC "-$mode" main.c note.s -Wl,-T,note.ld -o "$pass"
++    done
++    ./check < final
++    python3 -c 'from link import *; assert executable(Path("train").read_bytes()) == executable(Path("final").read_bytes())'
++    if test "$mode" = shared; then
++        python3 -c 'import ctypes; assert ctypes.CDLL("./final").answer()==42'
++    else
++        ./final
++    fi
++    echo "$mode passed"
++done
