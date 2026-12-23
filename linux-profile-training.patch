@@ -1,0 +1,115 @@
+From 86015b6ab073fc8c5cf784023a0afc60c242b22d Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 20:39:45 -0800
+Subject: [PATCH] tools/mm: derive ELF page masks from labeled startup traces
+
+Count a page once per workload even when some commands run more
+often. Compare coverage across all workloads, repeated pages and
+isolated one-off observations. Emit only the bitmap for a reserved
+profile slot. The guest kernel and note format are unchanged.
+---
+ tools/mm/exec-profile/confidence.py | 92 +++++++++++++++++++++++++++++
+ 1 file changed, 92 insertions(+)
+ create mode 100644 tools/mm/exec-profile/confidence.py
+
+diff --git a/tools/mm/exec-profile/confidence.py b/tools/mm/exec-profile/confidence.py
+new file mode 100644
+index 0000000..a3c8a48
+--- /dev/null
++++ b/tools/mm/exec-profile/confidence.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0
++"""Emit a little-endian page bitmap from labeled executable traces.
++
++Usage: python3 confidence.py TRAINING.LOG /ram/train 8 union > bitmap.bin
++
++Collect HOT records with fault-around disabled, followed by a ROW for
++each memory sample. Assign distinct task names to distinct workloads.
++Use only trusted traces from the identical linked executable layout.
++This emits the bitmap payload alone. It does not edit an executable.
++"""
++import argparse
++import sys
++
++
++def observations(lines, image, capacity):
++    groups = {}
++    samples = set()
++    size = None
++    task = None
++    bits = 0
++    finished = False
++    for line in lines:
++        line = line.strip()
++        if line.startswith(('ERROR', 'FAIL', 'BUG:', 'Kernel panic', 'WARNING:')):
++            raise ValueError('guest error')
++        if line == 'FINISHED':
++            finished = True
++        if line.startswith('HOT,'):
++            _, label, path, length, start, mask = line.split(',')
++            if path != image:
++                continue
++            if finished or task not in (None, label):
++                raise ValueError('missing sample boundary')
++            task = label
++            length, start, mask = int(length), int(start), int(mask, 16)
++            if size not in (None, length) or length <= 0:
++                raise ValueError('inconsistent file size')
++            size = length
++            if not 0 < mask < 1 << 64 or start < 0 or (
++                    start + mask.bit_length() > min(capacity, (size + 4095) // 4096)):
++                raise ValueError('page outside file or bitmap')
++            bits |= mask << start
++        if line.startswith('ROW,'):
++            _, label, arm, run, memory, *_ = line.split(',')
++            key = (label, int(run))
++            if (finished or label != task or not bits or key in samples or
++                    memory != '1' or arm != '2'):
++                raise ValueError('invalid training sample')
++            samples.add(key)
++            groups[label] = groups.get(label, 0) | bits
++            bits, task = 0, None
++    if not finished or bits or len(groups) < 2:
++        raise ValueError('incomplete training or insufficient workloads')
++    return groups
++
++
++def profile(groups, policy):
++    union = repeated = 0
++    for mask in groups.values():
++        repeated |= union & mask
++        union |= mask
++    if policy == 'union':
++        return union
++    if policy == 'repeat':
++        return repeated
++    if policy == 'isolated':
++        rare = union ^ repeated
++        return repeated | (rare & ~((rare << 1) | (rare >> 1)))
++    raise ValueError('unknown policy')
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('log', type=argparse.FileType('r'))
++    parser.add_argument('image')
++    parser.add_argument('words', type=int)
++    parser.add_argument('policy', choices=['union', 'repeat', 'isolated'])
++    args = parser.parse_args()
++    if not 1 <= args.words <= 400:
++        parser.error('expected 1..400 words')
++    try:
++        mask = profile(observations(args.log, args.image, args.words * 64), args.policy)
++    except ValueError as error:
++        parser.error(str(error))
++    if not mask:
++        parser.error('empty profile')
++    sys.stdout.buffer.write(mask.to_bytes(8 * args.words, 'little'))
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.56.1
+
