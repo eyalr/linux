@@ -1,0 +1,267 @@
+From ee3f04d8c5268254518e9d2368338d1806e64086 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 18:58:42 -0800
+Subject: [PATCH 1/3] mm: sample adjacent PTEs at predicted window edges to
+ detect scans
+
+---
+ mm/filemap.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index c2183ef..5ce33ef 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3718,6 +3718,37 @@ void filemap_check_exec_note(struct address_space *mapping)
+ 		set_bit(AS_EXEC_NOTE, &mapping->flags);
+ }
+ 
++/*
++ * A scan entering a new window may happen to hit a predicted page.
++ * Two populated neighbours behind it suggest continuing the scan.
++ * Stay inside this VMA and PTE table. Sampling is advisory and racy.
++ */
++static bool exec_scan(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long addr = vmf->address;
++	pte_t *pte;
++	int step;
++	bool dense;
++
++	if (vmf->pgoff == first && pte_index(addr) >= 2 &&
++	    addr - vma->vm_start >= 2 * PAGE_SIZE)
++		step = -1;
++	else if (vmf->pgoff == last && pte_index(addr) < PTRS_PER_PTE - 2 &&
++		 vma->vm_end - addr > 2 * PAGE_SIZE)
++		step = 1;
++	else
++		return false;
++
++	pte = pte_offset_map(vmf->pmd, addr);
++	if (!pte)
++		return false;
++	dense = pte_present(ptep_get(pte + step)) &&
++		pte_present(ptep_get(pte + 2 * step));
++	pte_unmap(pte);
++	return dense;
++}
++
+ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+ 					       pgoff_t *first, pgoff_t *last)
+ {
+@@ -3728,7 +3759,7 @@ static noinline unsigned long exec_profile_mask(struct vm_fault *vmf,
+ 		return 0;
+ 	mask = cached_exec_mask(vmf->vma->vm_file->f_mapping, *first, *last);
+ 	/* A mismatch falls back for the entire fault window. */
+-	if (!(mask & BIT(vmf->pgoff - *first)))
++	if (!(mask & BIT(vmf->pgoff - *first)) || exec_scan(vmf, *first, *last))
+ 		return 0;
+ 
+ 	*last = *first + __fls(mask);
+-- 
+2.56.1
+
+
+From d62ed09424c73006b7ebc16485fe89dac5ea6c37 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 18:58:42 -0800
+Subject: [PATCH 2/3] mm: cover short strides by sampling beyond the nearer
+ window boundary
+
+---
+ mm/filemap.c | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 5ce33ef..8521d6d 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3726,19 +3726,27 @@ void filemap_check_exec_note(struct address_space *mapping)
+ static bool exec_scan(struct vm_fault *vmf, pgoff_t first, pgoff_t last)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+-	unsigned long addr = vmf->address;
++	unsigned long addr;
++	pgoff_t left = vmf->pgoff - first, right = last - vmf->pgoff;
+ 	pte_t *pte;
+ 	int step;
+ 	bool dense;
+ 
+-	if (vmf->pgoff == first && pte_index(addr) >= 2 &&
+-	    addr - vma->vm_start >= 2 * PAGE_SIZE)
++	/* Cover strides up to four pages, sampling outside the window. */
++	if (left <= right && left < 4) {
++		addr = vmf->address - left * PAGE_SIZE;
++		if (pte_index(addr) < 2 || addr - vma->vm_start < 2 * PAGE_SIZE)
++			return false;
+ 		step = -1;
+-	else if (vmf->pgoff == last && pte_index(addr) < PTRS_PER_PTE - 2 &&
+-		 vma->vm_end - addr > 2 * PAGE_SIZE)
++	} else if (right < 4) {
++		addr = vmf->address + right * PAGE_SIZE;
++		if (pte_index(addr) >= PTRS_PER_PTE - 2 ||
++		    vma->vm_end - addr <= 2 * PAGE_SIZE)
++			return false;
+ 		step = 1;
+-	else
++	} else {
+ 		return false;
++	}
+ 
+ 	pte = pte_offset_map(vmf->pmd, addr);
+ 	if (!pte)
+-- 
+2.56.1
+
+
+From 475495c15c45109be5541ba78b95e735d95eaa30 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 18:59:15 -0800
+Subject: [PATCH 3/3] tools/mm: restore scan probe and selected guest
+ measurements
+
+---
+ tools/mm/exec-profile/compare/run-scan.sh | 23 ++++++++++
+ tools/mm/exec-profile/compare/scan.md     | 55 +++++++++++++++++++++++
+ tools/mm/exec-profile/disk/probe.c        | 18 ++++++--
+ 3 files changed, 93 insertions(+), 3 deletions(-)
+ create mode 100644 tools/mm/exec-profile/compare/run-scan.sh
+ create mode 100644 tools/mm/exec-profile/compare/scan.md
+
+diff --git a/tools/mm/exec-profile/compare/run-scan.sh b/tools/mm/exec-profile/compare/run-scan.sh
+new file mode 100644
+index 0000000..ee5f7d6
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/run-scan.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++set -eu
++here=$(dirname "$(realpath "$0")")
++gcc -O2 -static "$here/../disk/probe.c" -o extended
++printf 'dir /dev 0755 0 0\ndir /proc 0755 0 0\nnod /dev/console 0600 0 0 c 5 1\nfile /init %s/extended 0755 0 0\n' "$PWD" >extended.manifest
++"$KERNEL/usr/gen_init_cpio" -o extended.cpio extended.manifest
++for kernel in "$@"; do
++    log=$(basename "$kernel").extended
++    rc=0
++    timeout 600 qemu-system-x86_64 -icount shift=2,sleep=off \
++        -machine pc,accel=tcg -cpu max -smp 1 -m 1024 -no-reboot \
++        -nographic -nodefaults -serial stdio -monitor none \
++        -L "${QEMUDIR:-/usr/share/qemu}" -bios "${BIOS:-/usr/share/seabios/bios-256k.bin}" \
++        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
++        -kernel "$kernel" -initrd extended.cpio \
++        -append 'console=ttyS0 earlyprintk=serial nokaslr panic=-1 random.trust_cpu=on tsc_early_khz=1000000 tsc=reliable' >"$log" 2>&1 || rc=$?
++    test "$rc" = 1
++    grep -q '^FINISHED' "$log"
++    grep -q '^LIFETIME 64' "$log"
++    test "$(grep -c ^PROBE "$log")" = 544
++    awk -F, '$1=="PROBE" && $2==0 {n[$3]++; f[$3]+=$5; p[$3]+=$6}
++        END {for(i=0;i<12;i++){if(n[i]!=16)exit 1; print FILENAME,i,f[i]/16,p[i]/16}}' "$log"
++done
+diff --git a/tools/mm/exec-profile/compare/scan.md b/tools/mm/exec-profile/compare/scan.md
+new file mode 100644
+index 0000000..64431bf
+--- /dev/null
++++ b/tools/mm/exec-profile/compare/scan.md
+@@ -0,0 +1,55 @@
++# Scan recovery experiment on Linux 6.18
++
++Reconstructed from the recorded edits and selected results after workspace
++cleanup. Apply linux-scan.patch with git am after linux-startup.patch,
++linux-disk-profiles.patch and linux-filemap-study.patch in that order.
++Use the first commit for edge, the second for wide and the final test
++harness for both. See compare/README.md for the gated baseline, guest
++build and Bash measurements. The original logs are unavailable.
++
++Two present PTEs beyond the nearest fault window boundary suggest a scan.
++Edge checks exact boundary hits. Wide includes positions up to three pages
++inside the boundary. Only speculation changes. No per-VMA state is added.
++Prior speculation may be mistaken for demand. A PMD or VMA boundary can
++hide evidence of a scan. Irregular access still incurs extra faults.
++The experimental address_space flag needs review. No SMP or native tests.
++
++Mean minor faults over 16 alignments in a 1024-page memfd, reading bytes
++from a private executable mapping. Stock is pristine Linux v6.18.
++
++| Walk | Stock | Gated | Edge | Wide |
++|---|---:|---:|---:|---:|
++| Matching sparse |47.5|47.5|47.5|47.5|
++| Forward |64.9375|69.75|66.125|66|
++| Reverse |64.9375|68.875|65.25|65.125|
++| Stride 2 |64.875|73.5|69.875|66|
++| Stride 4 |64.75|81|77.375|66|
++| Permuted |64.9375|69.5625|69.3125|68.4375|
++| Sparse then dense |56.4375|59.3125|57.5|57.4375|
++
++Matched sparse mean pages present fell from 760 to 64 for all profile
++variants. The worst stride-four count fell from 97 gated to 68 wide.
++All four kernels completed 544 rows and 64 lifetime iterations each.
++
++Warm ext4 Bash results used QEMU TCG instruction counting, with 484
++application rows per boot across all workloads. CPU changes are median
++paired active vs inactive on the same kernel. RSS is stopped-process
++smaps, in KiB. Edge had six boots and wide two, split equally between
++disk placements. The sample sizes do not establish a CPU winner.
++
++| Variant | Workload | CPU change | Inactive RSS | Active RSS |
++|---|---|---:|---:|---:|
++| Edge | Startup | -1.30% | 2874 | 2608 |
++| Wide | Startup | -1.80% | 2868 | 2656 |
++| Edge | Loop | -0.70% | 2868 | 2632 |
++| Wide | Loop | -0.81% | 2880 | 2634 |
++| Edge | Held-out function | +0.10% | 2872 | 2754 |
++| Wide | Held-out function | +0.14% | 2872 | 2776 |
++
++Cold CPU changed sign with placement. Unprofiled smoke tests (five timing
++runs) gave edge/wide guest CPU changes vs stock of +0.28/-0.87% for Bash,
++-0.04/-0.18% for Python, -0.31/-0.56% for Git and +0.46/-1.32% for Node.
++These measurements cannot exclude regressions.
++
++Run bash /path/to/compare/run-scan.sh /path/to/{stock,gated,edge,wide}.bz
++from a disposable directory with KERNEL pointing at a built kernel tree.
+diff --git a/tools/mm/exec-profile/disk/probe.c b/tools/mm/exec-profile/disk/probe.c
+index 924ec23..d07c273 100644
+--- a/tools/mm/exec-profile/disk/probe.c
++++ b/tools/mm/exec-profile/disk/probe.c
+@@ -60,7 +60,19 @@ static void trial(int kind,int mode,int phase){
+  if(mode==3)check(madvise(p,SIZE,MADV_SEQUENTIAL)==0);
+  struct rusage a,z;getrusage(RUSAGE_SELF,&a);
+  unsigned sum=0;
+- for(int i=0;i<N;i+=mode==4?1:32){
++ if(mode>=6){
++  /* Reverse, stride 2/4, permuted dense, permuted sparse, and
++     a correctly predicted sparse prefix followed by a scan. */
++  int stride=mode==7?2:mode==8?4:mode==10?16:1;
++  unsigned expect=0;
++  for(int i=0;i<N;i+=stride){
++   int j=mode==6?N-1-i:mode==9||mode==10?(i*173)%N:i;
++   if(mode==11 && i<N/2 && i%32!=0 && i%32!=8)continue;
++   sum+=p[j*P+4095];
++   if(j)expect+=90;
++  }
++  check(sum==expect);
++ }else for(int i=0;i<N;i+=mode==4?1:32){
+   sum+=p[i*P+4095];
+   if(mode!=4)sum+=p[(i+(mode==5?15:8))*P+4095];
+  }
+@@ -68,7 +80,7 @@ static void trial(int kind,int mode,int phase){
+  static uint64_t v[N];
+  check(pread(pm,v,sizeof v,(uintptr_t)p/P*8)==sizeof v);
+  int present=0;for(int j=0;j<N;j++)present+=v[j]>>63;
+- check(sum==90*(mode==4?N-1:63));
++ if(mode<6)check(sum==90*(mode==4?N-1:63));
+  printf("PROBE,%d,%d,%d,%ld,%d,%d\n",kind,mode,phase,z.ru_minflt-a.ru_minflt,present,sum);
+  check(!munmap(b,SIZE+16*P));
+ }
+@@ -82,7 +94,7 @@ int main(void){
+  }
+  for(int k=0;k<=22;k++){
+   install(k);
+-  for(int mode=0;mode<(k==0?6:1);mode++)
++  for(int mode=0;mode<(k==0?12:1);mode++)
+    for(int phase=0;phase<16;phase++)trial(k,mode,phase);
+  }
+  for(int i=0;i<64;i++){
+-- 
+2.56.1
+
